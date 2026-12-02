@@ -47,6 +47,17 @@ public static class NextDayPickGuard
     /// <summary>预检日成交额下限（元）；低于此仍硬拦，50～原 8000 万区间可过预检。</summary>
     public const decimal PreviewMinAmountYuan = 40_000_000m;
 
+    /// <summary>主板/创业板：昨收→开盘缺口 ≤ 该值（%）判 GapDownOpen。</summary>
+    public const decimal GapDownOpenThresholdPct = -1.5m;
+    /// <summary>科创板（688）：更严低开阈值。</summary>
+    public const decimal StarGapDownOpenThresholdPct = -1.2m;
+    /// <summary>指数近 1 日 ≥ 该值视为强指数日，禁止明显相对落后。</summary>
+    public const decimal StrongIndexDayThresholdPct = 1.5m;
+    /// <summary>强指数日要求的最低 5 日超额（非企稳题材）。</summary>
+    public const decimal StrongIndexMinRs5dPct = 0m;
+    /// <summary>强指数日企稳/超跌题材允许的最低 5 日超额（仍禁止大幅跑输）。</summary>
+    public const decimal StrongIndexMinRs5dMeanRevPct = -2.0m;
+
     /// <summary>题材结构化分级：纯叙事拦截 / 弱约束抬门槛 / 正常。</summary>
     public static NextDayThemeClass ClassifyTheme(string? theme)
     {
@@ -107,7 +118,8 @@ public static class NextDayPickGuard
     /// <summary>
     /// 按题材与当日是否弱市调整阈值：
     /// 非弱市日一律关掉历史 MarketDrag 粘滞的 PreferAbsolute（RS≥1.5% 仅当日弱市生效）；
-    /// 企稳/超跌再放宽相对弱势底；预检可软处理流动性。
+    /// 企稳/超跌再放宽相对弱势底，但<strong>不</strong>关闭 GapDown / 强指数日相对落后门控；
+    /// 预检可软处理流动性。
     /// </summary>
     public static NextDayPickThresholds AdjustForThemeAndSession(
         NextDayPickThresholds t,
@@ -125,8 +137,9 @@ public static class NextDayPickGuard
             {
                 t = t with
                 {
-                    // 允许明显弱于指数（题材本身找超跌/企稳），仍拦极弱
-                    WeakRelative5dThresholdPct = Math.Min(t.WeakRelative5dThresholdPct, -4.0m)
+                    // 允许弱于指数（找超跌/企稳），仍拦极弱；强指数日仅放宽到 -2%
+                    WeakRelative5dThresholdPct = Math.Min(t.WeakRelative5dThresholdPct, -4.0m),
+                    StrongIndexMinRs5dPct = Math.Min(t.StrongIndexMinRs5dPct, StrongIndexMinRs5dMeanRevPct)
                 };
             }
             else
@@ -135,9 +148,21 @@ public static class NextDayPickGuard
                 {
                     PreferAbsoluteDirection = false,
                     WeakMarketMinRs5dPct = 0m,
-                    WeakRelative5dThresholdPct = Math.Min(t.WeakRelative5dThresholdPct, -4.0m)
+                    WeakRelative5dThresholdPct = Math.Min(t.WeakRelative5dThresholdPct, -4.0m),
+                    StrongIndexMinRs5dPct = Math.Min(t.StrongIndexMinRs5dPct, StrongIndexMinRs5dMeanRevPct)
                 };
             }
+        }
+
+        // 弱市：强制缩批次 / 抬置信 / 同题材上限（与校准叠加取更严）
+        if (weakMarketDay)
+        {
+            t = t with
+            {
+                ConfidenceFloor = Math.Max(t.ConfidenceFloor, 0.65m),
+                MaxPicksPerBatch = Math.Min(t.MaxPicksPerBatch, WeakMarketMaxPicksPerBatch),
+                MaxSameThemePerBatch = Math.Min(t.MaxSameThemePerBatch, 1)
+            };
         }
 
         if (preview)
@@ -165,15 +190,31 @@ public static class NextDayPickGuard
                 ? $"近5日相对创业板指超额 ≥ {t.WeakMarketMinRs5dPct:0.#}%（弱市/绝对方向门控）"
                 : $"近5日相对创业板指超额 ≥ {t.WeakRelative5dThresholdPct:0.#}%";
 
+        var gapLine = t.BlockGapDownOpen
+            ? $"昨收→开盘缺口须 &gt; {t.GapDownOpenThresholdPct:0.#}%（科创688须 &gt; {t.StarGapDownOpenThresholdPct:0.#}%），否则 GapDownOpen 剔除；"
+            : "";
+        var strongRsLine = t.BlockStrongIndexWeakRs
+            ? $"指数近1日≥{t.StrongIndexDayThresholdPct:0.#}% 的强指数日：近5日超额须 ≥ {t.StrongIndexMinRs5dPct:0.#}%（禁绝对反弹却大幅跑输）；"
+            : "";
+        var volFade = t.RequireVolumeConfirmOnFade || t.RequireVolumeConfirmOnWrongTiming
+            ? $"近周 ThemeFade/WrongTiming 偏多：须有板块/个股放量确认（近1日额/前5日均≥{MinVolumeSurgeRatio:0.##}）；"
+            : "";
+
         return
             "【可计算硬门槛·入库预检将按真源日K校验】" +
             $"日成交额≥{t.MinAmountYuan:N0}元；" +
             $"距20日高点须 &gt; {t.ChaseHighNearHighPct:0.#}% 或近1-2日涨幅 &lt; {t.ChaseHighRecentGainPct:0.#}%（否则判追高）；" +
+            gapLine +
+            strongRsLine +
             rsLine + "；" +
+            volFade +
             $"同行业≤{t.MaxSameThemePerBatch}只；本批最多{t.MaxPicksPerBatch}只；" +
             $"confidence≥{t.ConfidenceFloor:0.##}（入库）；" +
+            (weakMarketDay
+                ? $"弱市门控已启用（指数近1日≤{t.IndexWeakDayThresholdPct:0.#}%）：宁缺毋滥，禁止硬凑满仓；"
+                : "") +
             (meanRev
-                ? "题材为超跌/企稳：优先低位缩量后企稳或温和放量反弹，勿挑已连续强势贴高标的；"
+                ? "题材为超跌/企稳：优先低位缩量后企稳或温和放量反弹，勿挑已连续强势贴高标的；勿关闭相对强弱底线；"
                 : "优先相对偏强且非追高；") +
             "请先在脑内按上述门槛筛，再输出 8～10 只候选（过滤后目标留 2～4 只），禁止硬凑明显不达标代码。";
     }
@@ -326,15 +367,30 @@ public static class NextDayPickGuard
         var gap = CountTag(tagCounts, NextDayPickMetrics.TagGapDownOpen);
         var fade = CountTag(tagCounts, NextDayPickMetrics.TagThemeFade);
         var drag = CountTag(tagCounts, NextDayPickMetrics.TagMarketDrag);
+        var wrongTiming = CountTag(tagCounts, NextDayPickMetrics.TagCorrectThesisWrongTiming);
 
         if (chase * 100m / sampleSize >= 20m)
             t = t with { ChaseHighNearHighPct = 4.0m, ChaseHighRecentGainPct = 4.0m };
         if (weak * 100m / sampleSize >= 25m)
             t = t with { WeakRelative5dThresholdPct = -1.0m };
+        // GapDown 与高开低走分列：低开占比高 → 收紧缺口阈值；并保留高开低走拦
         if (gap * 100m / sampleSize >= 15m)
-            t = t with { BlockHighOpenChase = true };
+            t = t with
+            {
+                BlockGapDownOpen = true,
+                GapDownOpenThresholdPct = -1.2m,
+                StarGapDownOpenThresholdPct = -1.0m,
+                BlockHighOpenChase = true
+            };
         if (fade * 100m / sampleSize >= 20m)
-            t = t with { ThemeHitRateFloorPct = 45.0m, ConfidenceFloor = 0.60m };
+            t = t with
+            {
+                ThemeHitRateFloorPct = 45.0m,
+                ConfidenceFloor = 0.60m,
+                RequireVolumeConfirmOnFade = true
+            };
+        if (wrongTiming * 100m / sampleSize >= 20m)
+            t = t with { RequireVolumeConfirmOnWrongTiming = true, ConfidenceFloor = Math.Max(t.ConfidenceFloor, 0.60m) };
 
         if (directionHitRatePct is < 45m && sampleSize >= 8)
         {
@@ -397,8 +453,9 @@ public static class NextDayPickGuard
         var p = pattern.Trim();
         if (p.Length < 4 || p.Length > 48) return false;
         return ContainsAny(p,
-            "追高", "高开", "低走", "无放量", "放量滞涨", "缺口", "跌停", "弱市", "阴跌",
-            "接盘", "一字", "无量", "破位", "杀跌", "冲高回落", "高位放量");
+            "追高", "高开", "低走", "低开", "跳空", "隔夜低开", "缺口低开", "无放量", "放量滞涨",
+            "缺口", "跌停", "弱市", "阴跌", "接盘", "一字", "无量", "破位", "杀跌", "冲高回落",
+            "高位放量", "无板块放量", "无催化");
     }
 
     /// <summary>板块/行业别名：复盘降权主题与候选行业模糊对齐。</summary>
@@ -552,6 +609,20 @@ public static class NextDayPickGuard
 
         var reasons = new List<string>();
 
+        // 隔夜低开缺口（选股日/最近日K 开盘相对昨收）
+        if (thresholds.BlockGapDownOpen
+            && last.Open > 0
+            && TryPrevClose(bars, last) is { } gapPre
+            && gapPre > 0)
+        {
+            var gapPct = Math.Round((last.Open - gapPre) / gapPre * 100m, 4);
+            var thr = IsStarBoardSymbol(detail.Board?.Symbol)
+                ? thresholds.StarGapDownOpenThresholdPct
+                : thresholds.GapDownOpenThresholdPct;
+            if (gapPct <= thr)
+                reasons.Add($"隔夜低开缺口 {gapPct:N2}% ≤ {thr:0.#}%（GapDownOpen）");
+        }
+
         // 追高：靠近 20 日高 + 近 1～2 日大涨
         var lookback = bars.TakeLast(21).ToList();
         var prior = lookback.Count > 1 ? lookback.Take(lookback.Count - 1).ToList() : lookback;
@@ -614,6 +685,14 @@ public static class NextDayPickGuard
                 && rs5 < thresholds.WeakMarketMinRs5dPct)
                 reasons.Add(
                     $"绝对方向门控：近5日超额 {rs5:N2}% 未达 {thresholds.WeakMarketMinRs5dPct:N1}%");
+
+            // 强指数日：禁止「绝对反弹/微涨却大幅跑输」（韦尔类 WeakRelative 陷阱）
+            if (thresholds.BlockStrongIndexWeakRs
+                && index1.HasValue
+                && index1.Value >= thresholds.StrongIndexDayThresholdPct
+                && rs5 < thresholds.StrongIndexMinRs5dPct)
+                reasons.Add(
+                    $"强指数日相对落后：指数近1日 {index1:N2}%，个股5日超额 {rs5:N2}% &lt; {thresholds.StrongIndexMinRs5dPct:0.#}%");
         }
 
         if (reasons.Count > 0)
@@ -645,6 +724,11 @@ public static class NextDayPickGuard
         if (idx <= 0) return null;
         return bars[idx - 1].Close;
     }
+
+    /// <summary>科创板代码 688xxx。</summary>
+    public static bool IsStarBoardSymbol(string? symbol) =>
+        !string.IsNullOrWhiteSpace(symbol)
+        && symbol.Trim().StartsWith("688", StringComparison.Ordinal);
 }
 
 public sealed record NextDayPickThresholds(
@@ -661,7 +745,19 @@ public sealed record NextDayPickThresholds(
     int MaxPicksPerBatch = NextDayPickGuard.MaxPicksPerBatch,
     bool PreferAbsoluteDirection = false,
     /// <summary>预检时流动性不足改为 SoftSkip，避免中小盘题材整批被 成交额 砍光。</summary>
-    bool SoftLiquidityReject = false)
+    bool SoftLiquidityReject = false,
+    /// <summary>拦隔夜低开缺口（默认开）。</summary>
+    bool BlockGapDownOpen = true,
+    decimal GapDownOpenThresholdPct = -1.5m,
+    decimal StarGapDownOpenThresholdPct = -1.2m,
+    /// <summary>强指数日禁止相对大幅落后（默认开）。</summary>
+    bool BlockStrongIndexWeakRs = true,
+    decimal StrongIndexDayThresholdPct = 1.5m,
+    decimal StrongIndexMinRs5dPct = 0m,
+    /// <summary>近周 ThemeFade 偏多时入库强制放量确认。</summary>
+    bool RequireVolumeConfirmOnFade = false,
+    /// <summary>近周 WrongTiming 偏多时入库强制放量确认。</summary>
+    bool RequireVolumeConfirmOnWrongTiming = false)
 {
     public static NextDayPickThresholds Default { get; } = new(
         NextDayPickGuard.ConfidenceFloor,
@@ -676,7 +772,15 @@ public sealed record NextDayPickThresholds(
         BlockHighOpenChase: false,
         MaxPicksPerBatch: NextDayPickGuard.MaxPicksPerBatch,
         PreferAbsoluteDirection: false,
-        SoftLiquidityReject: false);
+        SoftLiquidityReject: false,
+        BlockGapDownOpen: true,
+        GapDownOpenThresholdPct: NextDayPickGuard.GapDownOpenThresholdPct,
+        StarGapDownOpenThresholdPct: NextDayPickGuard.StarGapDownOpenThresholdPct,
+        BlockStrongIndexWeakRs: true,
+        StrongIndexDayThresholdPct: NextDayPickGuard.StrongIndexDayThresholdPct,
+        StrongIndexMinRs5dPct: NextDayPickGuard.StrongIndexMinRs5dPct,
+        RequireVolumeConfirmOnFade: false,
+        RequireVolumeConfirmOnWrongTiming: false);
 }
 
 public sealed record NextDayPickFilterVerdict(

@@ -65,10 +65,149 @@ public class NextDayPickGuardTests
     public void IsExecutableAvoidPattern_And_SectorAlias()
     {
         Assert.True(NextDayPickGuard.IsExecutableAvoidPattern("高开低走追缺口"));
+        Assert.True(NextDayPickGuard.IsExecutableAvoidPattern("隔夜低开跳空"));
         Assert.False(NextDayPickGuard.IsExecutableAvoidPattern("市场情绪一般需要观察"));
         Assert.True(NextDayPickGuard.SectorAliasMatch("化学制药", "医药生物偏弱"));
         Assert.True(NextDayPickGuard.SectorAliasMatch("光伏设备", "新能源"));
         Assert.False(NextDayPickGuard.SectorAliasMatch("银行", "半导体"));
+    }
+
+    [Fact]
+    public void Calibrate_GapDown_Tightens_Gap_Threshold_And_Volume_On_Fade()
+    {
+        var tags = new Dictionary<string, int>
+        {
+            [NextDayPickMetrics.TagGapDownOpen] = 3,
+            [NextDayPickMetrics.TagThemeFade] = 3,
+            [NextDayPickMetrics.TagCorrectThesisWrongTiming] = 3
+        };
+        var t = NextDayPickGuard.CalibrateThresholds(tags, sampleSize: 12);
+        Assert.True(t.BlockGapDownOpen);
+        Assert.Equal(-1.2m, t.GapDownOpenThresholdPct);
+        Assert.True(t.BlockHighOpenChase);
+        Assert.True(t.RequireVolumeConfirmOnFade);
+        Assert.True(t.RequireVolumeConfirmOnWrongTiming);
+    }
+
+    [Fact]
+    public void Evaluate_Rejects_GapDownOpen()
+    {
+        var bars = new List<DailyBar>();
+        var d0 = new DateTime(2026, 11, 1);
+        for (var i = 0; i < 10; i++)
+        {
+            bars.Add(new DailyBar
+            {
+                Date = d0.AddDays(i),
+                Open = 10, High = 10.2m, Low = 9.8m, Close = 10m,
+                Amount = 200_000_000m
+            });
+        }
+
+        // 最后一日相对昨收低开 -2.5%
+        bars.Add(new DailyBar
+        {
+            Date = d0.AddDays(10),
+            Open = 9.75m, High = 9.9m, Low = 9.5m, Close = 9.6m,
+            Amount = 180_000_000m
+        });
+
+        var detail = new StockDetailBundle
+        {
+            Board = new StockQuoteBoard
+            {
+                Symbol = "300161", Name = "测", Last = 9.6m, Open = 9.75m, High = 9.9m,
+                Low = 9.5m, PreClose = 10m, Change = -0.4m, ChangePercent = -4m,
+                Volume = 1, Amount = 180_000_000m, TurnoverRate = 1, AsOf = DateTime.Now
+            },
+            Fundamentals = new StockFundamentals(),
+            FundFlow = new FundFlowSnapshot(),
+            DailyBars = bars,
+            MinuteBars = Array.Empty<MinuteBar>(),
+            IsSimulated = false
+        };
+
+        var v = NextDayPickGuard.EvaluateLiquidityAndPath(
+            detail, null, NextDayPickThresholds.Default, bars[^1].Date);
+        Assert.False(v.Accepted);
+        Assert.Contains("GapDownOpen", v.Reason!);
+    }
+
+    [Fact]
+    public void Evaluate_Rejects_StrongIndex_WeakRs()
+    {
+        var d0 = new DateTime(2026, 11, 1);
+        var stockBars = new List<DailyBar>();
+        var indexBars = new List<DailyBar>();
+        for (var i = 0; i < 8; i++)
+        {
+            stockBars.Add(new DailyBar
+            {
+                Date = d0.AddDays(i),
+                Open = 10, High = 10.1m, Low = 9.9m, Close = 10m,
+                Amount = 200_000_000m
+            });
+            indexBars.Add(new DailyBar
+            {
+                Date = d0.AddDays(i),
+                Open = 100, High = 101, Low = 99, Close = 100m + i * 0.1m,
+                Amount = 1
+            });
+        }
+
+        // 指数近1日大涨 ~+3%，个股5日几乎不涨 → RS 明显落后
+        indexBars[^1] = new DailyBar
+        {
+            Date = d0.AddDays(7),
+            Open = 100.5m, High = 104m, Low = 100m, Close = 103.5m,
+            Amount = 1
+        };
+
+        var stock = new StockDetailBundle
+        {
+            Board = new StockQuoteBoard
+            {
+                Symbol = "603501", Name = "测", Last = 10m, Open = 10, High = 10.1m,
+                Low = 9.9m, PreClose = 10, Change = 0, ChangePercent = 0,
+                Volume = 1, Amount = 200_000_000m, TurnoverRate = 1, AsOf = DateTime.Now
+            },
+            Fundamentals = new StockFundamentals(),
+            FundFlow = new FundFlowSnapshot(),
+            DailyBars = stockBars,
+            MinuteBars = Array.Empty<MinuteBar>(),
+            IsSimulated = false
+        };
+        var index = new StockDetailBundle
+        {
+            Board = new StockQuoteBoard
+            {
+                Symbol = "399006", Name = "创指", Last = 103.5m, Open = 100.5m, High = 104m,
+                Low = 100m, PreClose = 100.6m, Change = 2.9m, ChangePercent = 2.9m,
+                Volume = 1, Amount = 1, TurnoverRate = 0, AsOf = DateTime.Now
+            },
+            Fundamentals = new StockFundamentals(),
+            FundFlow = new FundFlowSnapshot(),
+            DailyBars = indexBars,
+            MinuteBars = Array.Empty<MinuteBar>(),
+            IsSimulated = false
+        };
+
+        var v = NextDayPickGuard.EvaluateLiquidityAndPath(
+            stock, index, NextDayPickThresholds.Default, stockBars[^1].Date);
+        Assert.False(v.Accepted);
+        Assert.Contains("强指数日", v.Reason!);
+    }
+
+    [Fact]
+    public void WeakMarket_Adjust_Forces_Batch_And_Confidence()
+    {
+        var t = NextDayPickGuard.AdjustForThemeAndSession(
+            NextDayPickThresholds.Default, "电网设备持续放量", weakMarketDay: true);
+        Assert.True(t.ConfidenceFloor >= 0.65m);
+        Assert.True(t.MaxPicksPerBatch <= NextDayPickGuard.WeakMarketMaxPicksPerBatch);
+        Assert.Equal(1, t.MaxSameThemePerBatch);
+        Assert.True(t.BlockGapDownOpen);
+        Assert.True(t.BlockStrongIndexWeakRs);
     }
 
     [Fact]

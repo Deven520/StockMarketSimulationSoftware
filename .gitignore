@@ -13,7 +13,7 @@ obj/
 identity.db
 stocksim.db
 app.db
-# 团队共享调试库（仅主库；不含 -wal/-shm）
+# 团队共享主库经 Git LFS 跟踪（见 .gitattributes）；不含 -wal/-shm
 !src/StockSim.Web/stocksim.db
 
 ## Local publish output (deploy via scripts, do not version binaries)

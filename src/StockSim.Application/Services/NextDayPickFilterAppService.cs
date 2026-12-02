@@ -146,7 +146,11 @@ public sealed class NextDayPickFilterAppService
             thresholds.PreferAbsoluteDirection,
             dragMissPct,
             missRows.Count,
-            missButBeat);
+            missButBeat,
+            thresholds.BlockGapDownOpen,
+            thresholds.BlockStrongIndexWeakRs,
+            thresholds.RequireVolumeConfirmOnFade,
+            thresholds.RequireVolumeConfirmOnWrongTiming);
     }
 
     /// <summary>供 GoalToPrompt 注入的校准摘要（含周标签统计与动态阈值）。</summary>
@@ -216,7 +220,15 @@ public sealed class NextDayPickFilterAppService
                 $"指数近1日≤{thresholds.IndexWeakDayThresholdPct:0.#}% 视为弱市：" +
                 $"confidence≥{Math.Max(thresholds.ConfidenceFloor, 0.65m):0.##}，" +
                 $"RS5d≥{thresholds.WeakMarketMinRs5dPct:0.#}%，" +
-                $"同行业≤{thresholds.MaxSameThemePerBatch}，批次≤{Math.Min(thresholds.MaxPicksPerBatch, NextDayPickGuard.WeakMarketMaxPicksPerBatch)}。",
+                $"同行业≤1，批次≤{NextDayPickGuard.WeakMarketMaxPicksPerBatch}；宁缺毋滥禁止硬凑。",
+            gapDownGate =
+                thresholds.BlockGapDownOpen
+                    ? $"昨收→开盘缺口 ≤{thresholds.GapDownOpenThresholdPct:0.#}%（科创≤{thresholds.StarGapDownOpenThresholdPct:0.#}%）硬剔除 GapDownOpen。"
+                    : null,
+            strongIndexRsGate =
+                thresholds.BlockStrongIndexWeakRs
+                    ? $"指数近1日≥{thresholds.StrongIndexDayThresholdPct:0.#}% 时近5日超额须≥{thresholds.StrongIndexMinRs5dPct:0.#}%（禁强指数日大幅跑输）。"
+                    : null,
             thresholds = new
             {
                 confidenceFloor = thresholds.ConfidenceFloor,
@@ -229,14 +241,23 @@ public sealed class NextDayPickFilterAppService
                 maxSameThemePerBatch = thresholds.MaxSameThemePerBatch,
                 maxPicksPerBatch = thresholds.MaxPicksPerBatch,
                 preferAbsoluteDirection = thresholds.PreferAbsoluteDirection,
-                blockHighOpenChase = thresholds.BlockHighOpenChase
+                blockHighOpenChase = thresholds.BlockHighOpenChase,
+                blockGapDownOpen = thresholds.BlockGapDownOpen,
+                gapDownOpenThresholdPct = thresholds.GapDownOpenThresholdPct,
+                starGapDownOpenThresholdPct = thresholds.StarGapDownOpenThresholdPct,
+                blockStrongIndexWeakRs = thresholds.BlockStrongIndexWeakRs,
+                strongIndexDayThresholdPct = thresholds.StrongIndexDayThresholdPct,
+                strongIndexMinRs5dPct = thresholds.StrongIndexMinRs5dPct,
+                requireVolumeConfirmOnFade = thresholds.RequireVolumeConfirmOnFade,
+                requireVolumeConfirmOnWrongTiming = thresholds.RequireVolumeConfirmOnWrongTiming
             },
             hardRules =
-                "入库硬过滤：confidence≥阈值；须有 invalidation；追高/5日相对弱势/弱市门控/流动性；" +
+                "入库硬过滤：confidence≥阈值；须有 invalidation；追高/隔夜低开缺口/5日相对弱势/强指数日RS/弱市门控/流动性；" +
                 "同行业一批最多 MaxSameThemePerBatch；弱命中/叙事题材须更强催化剂否则剔除；" +
-                "须硬消化 pickHints.downweightThemes（含板块别名）/ 可执行 avoidPatterns；" +
-                "弱市日优先绝对方向+相对强弱双达标，禁止硬凑。" +
-                "超跌/企稳题材：不套用历史 PreferAbsolute 的 RS≥1.5% 永久门控（非弱市日），请按 FormatHardGates 数值输出 8～10 候选。"
+                "须硬消化 pickHints.downweightThemes（含板块别名）/ 可执行 avoidPatterns（含低开/跳空）；" +
+                "弱市日强制缩批次+抬置信，优先绝对方向+相对强弱双达标，禁止硬凑；" +
+                "ThemeFade/WrongTiming 偏多时须放量确认。" +
+                "超跌/企稳题材：非弱市不粘滞 PreferAbsolute，但仍保留 GapDown 与强指数日相对底线；按 FormatHardGates 输出候选。"
         };
     }
 
@@ -597,7 +618,9 @@ public sealed class NextDayPickFilterAppService
                                       || ThemeFuzzyMatch(goal.ThemePreference, dw)
                                       || NextDayPickGuard.SectorAliasMatch(haystack, dw)
                                       || NextDayPickGuard.SectorAliasMatch(goal.ThemePreference, dw));
-            if (dwHit is not null && strict && (themePenalty || weakMarketDay))
+            if (dwHit is not null && strict
+                && (themePenalty || weakMarketDay || thresholds.PreferAbsoluteDirection
+                    || thresholds.RequireVolumeConfirmOnFade))
             {
                 MarkReject(s, $"{s.Symbol} 命中复盘降权题材「{Truncate(dwHit, 40)}」", rejected);
                 continue;
@@ -693,20 +716,28 @@ public sealed class NextDayPickFilterAppService
                 continue;
             }
 
-            // 题材含「放量」：近 1 日成交额须明显高于前 5 日均量
-            if (strict && NextDayPickGuard.RequiresVolumeSurge(goal.ThemePreference))
+            // 题材含「放量」，或近周 ThemeFade/WrongTiming 校准要求放量确认
+            var needVolumeConfirm = NextDayPickGuard.RequiresVolumeSurge(goal.ThemePreference)
+                                    || thresholds.RequireVolumeConfirmOnFade
+                                    || thresholds.RequireVolumeConfirmOnWrongTiming;
+            if (strict && needVolumeConfirm)
             {
                 var surge = NextDayPickGuard.TryVolumeSurgeRatio(detail, asOf);
+                var why = NextDayPickGuard.RequiresVolumeSurge(goal.ThemePreference)
+                    ? "放量主题"
+                    : thresholds.RequireVolumeConfirmOnFade
+                        ? "ThemeFade校准"
+                        : "WrongTiming校准";
                 if (surge is null)
                 {
-                    MarkReject(s, $"{s.Symbol} 放量主题缺少可校验成交额序列", rejected);
+                    MarkReject(s, $"{s.Symbol} {why}缺少可校验成交额序列", rejected);
                     continue;
                 }
 
                 if (surge.Value < NextDayPickGuard.MinVolumeSurgeRatio)
                 {
                     MarkReject(s,
-                        $"{s.Symbol} 放量未达标：近1日/前5日均额={surge.Value:0.##}（需≥{NextDayPickGuard.MinVolumeSurgeRatio:0.##}）",
+                        $"{s.Symbol} {why}放量未达标：近1日/前5日均额={surge.Value:0.##}（需≥{NextDayPickGuard.MinVolumeSurgeRatio:0.##}）",
                         rejected);
                     continue;
                 }
@@ -720,7 +751,8 @@ public sealed class NextDayPickFilterAppService
                     NextDayPickGuard.SectorAliasMatch(industry, dw)
                     || ThemeFuzzyMatch(industry, dw)))
             {
-                if (strict && (themePenalty || weakMarketDay || thresholds.PreferAbsoluteDirection))
+                if (strict && (themePenalty || weakMarketDay || thresholds.PreferAbsoluteDirection
+                               || thresholds.RequireVolumeConfirmOnFade))
                 {
                     MarkReject(s, $"{s.Symbol} 行业「{industry}」命中复盘降权板块", rejected);
                     continue;

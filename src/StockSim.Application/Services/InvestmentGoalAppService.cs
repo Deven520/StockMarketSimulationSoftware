@@ -1022,8 +1022,9 @@ public class InvestmentGoalAppService
                 "主 KPI 是方向命中与相对创业板指超额，不是冲涨停。");
             parts.Add(
                 "【复盘约束·强制】必须吸收 nextDayPickCalibration 中的 weakThemesMustDownweight、" +
-                "pickHintDigest、topFailureTags、narrativeThemeRule、marketDragRule、weakMarketGate 与 thresholds；" +
-                "禁止以「重大利好」类空叙事作为唯一催化；避免 ChaseHigh/WeakRelative/ThemeFade/GapDownOpen/MarketDrag；" +
+                "pickHintDigest、topFailureTags、narrativeThemeRule、marketDragRule、weakMarketGate、gapDownGate、strongIndexRsGate 与 thresholds；" +
+                "禁止以「重大利好」类空叙事作为唯一催化；避免 ChaseHigh/WeakRelative/ThemeFade/GapDownOpen/MarketDrag/WrongTiming；" +
+                "硬消化隔夜低开与强指数日相对落后；弱市禁止硬凑；" +
                 "同行业≤thresholds.maxSameThemePerBatch；指数近1日≤弱市阈时：宁缺毋滥、缩至≤3 只、抬 confidence，" +
                 "须同时追求绝对收涨与相对创业板指不弱，禁止硬凑满仓。" +
                 (themeCls != NextDayThemeClass.Ok
@@ -1098,8 +1099,9 @@ public class InvestmentGoalAppService
                 guidance =
                     "请结合热点新闻、题材、强弱，以及 recentNextDayPickReviews / nextDayPickCalibration：" +
                     "主 KPI=绝对方向命中+相对强弱；预期涨幅已钳制为温和隔日目标；" +
-                    "须强制吸收 weakThemesMustDownweight、pickHintDigest、topFailureTags、narrativeThemeRule、weakMarketGate、marketDragRule；" +
-                    "指数弱日缩批次、抬置信、勿硬凑；勿重复 ChaseHigh/WeakRelative/ThemeFade/GapDownOpen/MarketDrag；禁止纯重大利好空叙事。",
+                    "须强制吸收 weakThemesMustDownweight、pickHintDigest、topFailureTags、narrativeThemeRule、weakMarketGate、gapDownGate、strongIndexRsGate、marketDragRule；" +
+                    "指数弱日缩批次、抬置信、同行业≤1、勿硬凑；勿重复 ChaseHigh/WeakRelative/ThemeFade/GapDownOpen/MarketDrag/WrongTiming；" +
+                    "隔夜低开与强指数日跑输须硬剔除；禁止纯重大利好空叙事。",
                 hotNews = news.Select(n => new
                 {
                     title = n.Title,

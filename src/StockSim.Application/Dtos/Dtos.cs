@@ -519,7 +519,11 @@ public record NextDayCalibrationSummaryDto(
     bool PreferAbsoluteDirection = false,
     decimal? MarketDragMissPct = null,
     int MissSampleSize = 0,
-    int MissButBeatIndexCount = 0);
+    int MissButBeatIndexCount = 0,
+    bool BlockGapDownOpen = true,
+    bool BlockStrongIndexWeakRs = true,
+    bool RequireVolumeConfirmOnFade = false,
+    bool RequireVolumeConfirmOnWrongTiming = false);
 
 public record InvestmentGoalDetailDto(
     InvestmentGoalDto Goal,
