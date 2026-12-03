@@ -163,6 +163,7 @@
             <th>策略状态</th>
             <th title="操作「预测风险」：下一交易日下跌风险；括号内为近史方向命中率">次日风险</th>
             <th>成交通知</th>
+            <th title="深度预测：更宽高低价带宽 + webSearch 软上限6；关闭时默认条件检索≤1">深度预测</th>
             <th class="pool-actions-col">操作</th>
         </tr>
     </thead>
@@ -405,6 +406,19 @@
                     <input type="hidden" name="poolId" value="@poolId" />
                     <input type="hidden" name="itemId" value="@i.Id" />
                     <button type="submit" class="btn btn-sm btn-outline-info" title="用该股信息发一条测试推送">测试</button>
+                </form>
+            </td>
+            <td>
+                <form asp-action="SetDeepForecast" method="post" class="d-inline">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="poolId" value="@poolId" />
+                    <input type="hidden" name="itemId" value="@i.Id" />
+                    <input type="hidden" name="deepOn" value="@(i.DeepForecastEnabled ? "0" : "1")" />
+                    <button type="submit"
+                            class="btn btn-sm @(i.DeepForecastEnabled ? "btn-warning" : "btn-outline-secondary")"
+                            title="开：深度高低价（检索≤6、更宽带宽、跳过ATR融合）；关：默认条件检索≤1">
+                        @(i.DeepForecastEnabled ? "深度开" : "默认")
+                    </button>
                 </form>
             </td>
             <td class="pool-actions-col">

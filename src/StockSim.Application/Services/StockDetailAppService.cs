@@ -334,7 +334,8 @@ public class StockDetailAppService
                 risk is { Status: DownsideRiskStatus.Pending } ? null : risk?.Reason,
                 risk?.DirectionHitRatePct,
                 risk?.StrongHitRatePct,
-                risk?.EvalCount ?? 0));
+                risk?.EvalCount ?? 0,
+                item.DeepForecastEnabled));
         }
 
         return rows;
@@ -569,7 +570,8 @@ public class StockDetailAppService
             hitRate,
             avgMae,
             chartMarks,
-            dailyReviews);
+            dailyReviews,
+            poolItem?.DeepForecastEnabled ?? false);
     }
 
     private async Task<IReadOnlyList<ChartTradeMarkDto>> LoadChartTradeMarksAsync(

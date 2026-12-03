@@ -140,6 +140,52 @@ ${userPrompt}
 ${payloadJson || "{}"}`;
 }
 
+function parseForecastSearch(payloadJson) {
+  try {
+    const p = JSON.parse(payloadJson || "{}");
+    const fs = p.forecastSearch || {};
+    const enabled = fs.enabled === true;
+    const maxSearches = Math.max(0, Number(fs.maxSearches || 0) || 0);
+    const deep = p.deepForecast === true;
+    return { enabled: enabled && maxSearches > 0, maxSearches, deep };
+  } catch {
+    return { enabled: false, maxSearches: 0, deep: false };
+  }
+}
+
+function buildForecastOnlyPrompt(userPrompt, payloadJson, search) {
+  const searchRule = search.enabled
+    ? search.deep
+      ? `允许使用 webSearch 查询该股/所属板块近期新闻与风险，最多 ${search.maxSearches} 次；检索后必须结合 payload 日K与 forecastConstraints 给出高低价。禁止改仓库、禁止 shell。`
+      : `本次条件检索：最多使用 webSearch ${search.maxSearches} 次；优先查个股短讯/公告。禁止改仓库、禁止 shell。若一次检索已够用勿重复搜。`
+    : "本次禁止使用任何工具检索；仅依据下方 payload（日K/新闻/约束）预测。";
+
+  return `你是 A 股模拟系统的高低价预测员（ForecastOnly 专轮）。
+${searchRule}
+必须严格只输出一个 JSON 对象（不要 Markdown），字段遵循用户提示中的 expectedOutput / forecast 结构：
+{
+  "analysis": "中文分析（可简述检索要点）",
+  "forecast": {
+    "forDate": "yyyy-MM-dd",
+    "predictedHigh": 0,
+    "predictedLow": 0,
+    "source": "ai",
+    "countsTowardAccuracy": true,
+    "softBandMode": "softPrefer",
+    "capHighByLimitPct": 12,
+    "work": { "ref": 0, "atr": 0, "capHigh": 0, "floorLow": 0, "chosenHigh": 0, "chosenLow": 0 },
+    "rationale": "须引用 forecastConstraints 数字"
+  }
+}
+硬约束：遵守 payload.forecastConstraints 的 capHigh/floorLow/minWidth/maxWidth；predictedHigh≥refClose≥predictedLow；这是模拟预测非投资建议。
+
+用户提示：
+${userPrompt}
+
+上下文 JSON：
+${payloadJson || "{}"}`;
+}
+
 async function main() {
   const raw = readStdin();
   if (!raw.trim()) {
@@ -194,8 +240,13 @@ async function main() {
     }
   }
 
+  const forecastSearch =
+    type === "ForecastOnly" ? parseForecastSearch(task.payloadJson) : { enabled: false, maxSearches: 0, deep: false };
+
   let message;
-  if (type === "StrategyUpdate") {
+  if (type === "ForecastOnly") {
+    message = buildForecastOnlyPrompt(prompt, task.payloadJson, forecastSearch);
+  } else if (type === "StrategyUpdate") {
     message = buildStrategyPrompt(prompt, task.payloadJson);
   } else if (type === "GoalToPrompt") {
     message = buildGoalToPrompt(prompt, task.payloadJson);
@@ -203,10 +254,13 @@ async function main() {
     message = buildStockPickPrompt(prompt, task.payloadJson);
   }
 
+  // ForecastOnly 条件/深度检索仅开放 webSearch；其余任务保持纯文本，禁止改仓库
+  const tools =
+    type === "ForecastOnly" && forecastSearch.enabled ? ["webSearch"] : [];
+
   const options = {
     model: { id: modelId },
-    // 文本推理即可，禁止改仓库文件
-    tools: [],
+    tools,
     local: { cwd },
   };
   if (apiKey) options.apiKey = apiKey;

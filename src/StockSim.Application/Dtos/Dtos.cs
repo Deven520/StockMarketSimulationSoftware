@@ -31,7 +31,8 @@ public record StockPoolItemDto(
     DateTime? PredictedRiseDate = null,
     decimal? RiseReturnPct = null,
     bool? RiseSuccess = null,
-    DateTime? RiseEvaluatedAt = null);
+    DateTime? RiseEvaluatedAt = null,
+    bool DeepForecastEnabled = false);
 public record CreateStockPoolRequest(string Name, string? Description);
 public record AddPoolItemRequest(string Symbol, string Name, string? Tags, string? Remark);
 
@@ -92,7 +93,8 @@ public record PoolStockRowDto(
     string? RiskReason = null,
     decimal? RiskDirectionHitRatePct = null,
     decimal? RiskStrongHitRatePct = null,
-    int RiskEvalCount = 0);
+    int RiskEvalCount = 0,
+    bool DeepForecastEnabled = false);
 
 /// <summary>池列表风险预警摘要。</summary>
 public record DownsideRiskSummaryDto(
@@ -169,7 +171,8 @@ public record StockDetailPageDto(
     decimal? HitRatePct = null,
     decimal? AvgMeanAbsDeviationPct = null,
     IReadOnlyList<ChartTradeMarkDto>? ChartTradeMarks = null,
-    IReadOnlyList<DailyTReviewDto>? DailyTReviews = null);
+    IReadOnlyList<DailyTReviewDto>? DailyTReviews = null,
+    bool DeepForecastEnabled = false);
 
 /// <summary>做T股每日收盘复盘。</summary>
 public record DailyTReviewDto(

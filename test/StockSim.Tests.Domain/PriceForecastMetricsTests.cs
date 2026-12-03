@@ -156,7 +156,7 @@ public class PriceForecastMetricsTests
         Assert.False(c!.Degraded);
         Assert.True(c.Atr14 is > 0);
         Assert.True(c.CapHigh <= c.RefClose * 1.12m + 0.01m);
-        Assert.True(c.CapHigh <= c.RefClose + c.Atr14!.Value * 1.2m + 0.01m);
+        Assert.True(c.CapHigh <= c.RefClose + c.Atr14!.Value * PriceForecastMetrics.ConstraintCapHighAtrMultiple + 0.01m);
         Assert.True(c.FloorLow >= c.RefClose * 0.88m - 0.01m);
         Assert.True(c.MinWidth > 0 && c.MaxWidth >= c.MinWidth);
         Assert.True(c.CapHigh >= c.FloorLow);
@@ -366,9 +366,74 @@ public class PriceForecastMetricsTests
             CountsTowardAccuracy = true
         };
         var clamped = PriceForecastMetrics.ClampForecastToTradingBand(raw, 100m, atr: 3m, limitCapPct: 12m);
-        // 可达上沿 100+3*1.35=104.05
-        Assert.True(clamped.PredictedHigh <= 104.05m + 0.01m);
+        // 可达上沿 100+3*ReachableHighAtrMultiple（默认档已放宽）
+        var reach = 100m + 3m * PriceForecastMetrics.ReachableHighAtrMultiple;
+        Assert.True(clamped.PredictedHigh <= reach + 0.01m);
         Assert.True(clamped.PredictedHigh < 112m);
+    }
+
+    [Fact]
+    public void ResolveForecastSearchPlan_Default_Conditional_And_Deep_Budget()
+    {
+        var skip = PriceForecastMetrics.ResolveForecastSearchPlan(
+            deepForecast: false,
+            newsCatalystSuspected: true,
+            hasStockNews: true,
+            hasHotNews: true,
+            avgAiCombinedAccuracyPct: 70m,
+            biasSampleCount: 8);
+        Assert.False(skip.Enabled);
+        Assert.Equal(0, skip.MaxSearches);
+
+        var conditional = PriceForecastMetrics.ResolveForecastSearchPlan(
+            deepForecast: false,
+            newsCatalystSuspected: false,
+            hasStockNews: false,
+            hasHotNews: false,
+            avgAiCombinedAccuracyPct: 70m,
+            biasSampleCount: 8);
+        Assert.True(conditional.Enabled);
+        Assert.Equal(PriceForecastMetrics.DefaultSearchBudget, conditional.MaxSearches);
+
+        var deep = PriceForecastMetrics.ResolveForecastSearchPlan(
+            deepForecast: true,
+            newsCatalystSuspected: true,
+            hasStockNews: true,
+            hasHotNews: true,
+            avgAiCombinedAccuracyPct: 80m,
+            biasSampleCount: 10);
+        Assert.True(deep.Enabled);
+        Assert.Equal(PriceForecastMetrics.DeepSearchBudget, deep.MaxSearches);
+    }
+
+    [Fact]
+    public void BuildForecastConstraints_Deep_Allows_Wider_Cap()
+    {
+        var bars = new List<DailyBar>();
+        var d = new DateTime(2026, 10, 1);
+        var close = 100m;
+        for (var i = 0; i < 20; i++)
+        {
+            bars.Add(new DailyBar
+            {
+                Date = d.AddDays(i),
+                Open = close,
+                High = close + 2m,
+                Low = close - 2m,
+                Close = close + 0.5m,
+                Volume = 1000,
+                Amount = 100000
+            });
+            close += 0.5m;
+        }
+
+        var target = new DateTime(2026, 10, 25);
+        var std = PriceForecastMetrics.BuildForecastConstraints(bars, target, 12m, deepForecast: false);
+        var deep = PriceForecastMetrics.BuildForecastConstraints(bars, target, 12m, deepForecast: true);
+        Assert.NotNull(std);
+        Assert.NotNull(deep);
+        Assert.True(deep!.CapHigh >= std!.CapHigh);
+        Assert.True(deep.MaxWidth >= std.MaxWidth);
     }
 
     [Fact]

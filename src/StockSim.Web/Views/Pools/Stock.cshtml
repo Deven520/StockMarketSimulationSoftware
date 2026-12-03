@@ -52,6 +52,19 @@
         <div class="d-flex gap-2 align-items-center flex-wrap">
             @if (Model.PoolId.HasValue && Model.PoolItemId.HasValue)
             {
+                <form asp-action="SetDeepForecast" method="post" class="d-inline">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="poolId" value="@Model.PoolId" />
+                    <input type="hidden" name="itemId" value="@Model.PoolItemId" />
+                    <input type="hidden" name="symbol" value="@b.Symbol" />
+                    <input type="hidden" name="returnTo" value="stock" />
+                    <input type="hidden" name="deepOn" value="@(Model.DeepForecastEnabled ? "0" : "1")" />
+                    <button class="btn btn-sm @(Model.DeepForecastEnabled ? "btn-warning" : "btn-outline-light")"
+                            type="submit"
+                            title="深度预测：检索软上限6 + 更宽带宽；关闭为默认条件检索≤1">
+                        @(Model.DeepForecastEnabled ? "深度预测:开" : "深度预测:关")
+                    </button>
+                </form>
                 <form asp-action="RefreshStrategy" method="post" class="d-inline">
                     <input type="hidden" name="poolId" value="@Model.PoolId" />
                     <input type="hidden" name="itemId" value="@Model.PoolItemId" />
@@ -262,7 +275,7 @@
             </div>
             <div class="px-2"><partial name="_Pager" model="forecastPager" /></div>
             <div class="small text-muted p-2">
-                每晚约 22:00（及补跑）仅用真源日K对账；未收盘/无日K/模拟行情不对账。综合得分容差 5%。校准回看约 28 日并分「次日/当日」桶；ATR 可达包络压虚高上沿。交易日 15:00 前预测当日，否则下一交易日。盘中 softBand 会按近史准确率放宽/降权。
+                每晚约 22:00（及补跑）仅用真源日K对账；未收盘/无日K/模拟行情不对账。综合得分容差 5%。校准回看约 28 日并分「次日/当日」桶。默认条件检索≤1、ATR 带宽已放宽；开启「深度预测」后检索软上限 6 且跳过 ATR 融合。交易日 15:00 前预测当日，否则下一交易日。盘中 softBand 会按近史准确率放宽/降权。
                 @if (Model.AvgCombinedAccuracyPct.HasValue)
                 {
                     <span>历史综合准确率：@Model.AvgCombinedAccuracyPct?.ToString("N1")。</span>

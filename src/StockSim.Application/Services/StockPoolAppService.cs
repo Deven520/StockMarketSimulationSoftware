@@ -72,7 +72,7 @@ public class StockPoolAppService
             .Select(i => new StockPoolItemDto(
                 i.Id, i.StockPoolId, i.Symbol, i.Name, i.Tags, i.Source,
                 i.BoundStrategyId, i.StrategyUpdatedAt, i.InitialCash, i.AvailableCash, i.NotifyOnTrade, i.TradeStyle,
-                i.PredictedRiseDate, i.RiseReturnPct, i.RiseSuccess, i.RiseEvaluatedAt))
+                i.PredictedRiseDate, i.RiseReturnPct, i.RiseSuccess, i.RiseEvaluatedAt, i.DeepForecastEnabled))
             .ToListAsync(ct);
     }
 
@@ -191,6 +191,30 @@ public class StockPoolAppService
         return (true, enabled
             ? $"已开启 {item.Symbol} {item.Name} 成交通知"
             : $"已关闭 {item.Symbol} {item.Name} 成交通知");
+    }
+
+    /// <summary>开关：高低价深度预测（多轮检索 + 更宽带宽）。</summary>
+    public async Task<(bool Ok, string Message)> SetDeepForecastEnabledAsync(
+        Guid itemId,
+        bool enabled,
+        CancellationToken ct = default)
+    {
+        var item = await _db.StockPoolItems.FirstOrDefaultAsync(i => i.Id == itemId, ct);
+        if (item is null) return (false, "成分不存在");
+        item.DeepForecastEnabled = enabled;
+        item.LastModificationTime = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+
+        var saved = await _db.StockPoolItems.AsNoTracking()
+            .Where(i => i.Id == itemId)
+            .Select(i => i.DeepForecastEnabled)
+            .FirstAsync(ct);
+        if (saved != enabled)
+            return (false, $"保存失败：库中 DeepForecastEnabled 仍为 {saved}，请重启 Web 以补齐数据库列后重试");
+
+        return (true, enabled
+            ? $"已开启 {item.Symbol} {item.Name} 深度预测（检索软上限 {PriceForecastMetrics.DeepSearchBudget}）"
+            : $"已关闭 {item.Symbol} {item.Name} 深度预测（恢复默认条件检索≤{PriceForecastMetrics.DefaultSearchBudget}）");
     }
 
     /// <summary>
@@ -514,5 +538,5 @@ public class StockPoolAppService
     private static StockPoolItemDto MapItem(StockPoolItem i) =>
         new(i.Id, i.StockPoolId, i.Symbol, i.Name, i.Tags, i.Source, i.BoundStrategyId, i.StrategyUpdatedAt,
             i.InitialCash, i.AvailableCash, i.NotifyOnTrade, i.TradeStyle, i.PredictedRiseDate,
-            i.RiseReturnPct, i.RiseSuccess, i.RiseEvaluatedAt);
+            i.RiseReturnPct, i.RiseSuccess, i.RiseEvaluatedAt, i.DeepForecastEnabled);
 }

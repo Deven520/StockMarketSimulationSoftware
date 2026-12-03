@@ -397,6 +397,26 @@ public class PoolsController : Controller
         return RedirectToAction(nameof(Index));
     }
 
+    /// <summary>开关：高低价深度预测（多轮检索 + 更宽带宽）。</summary>
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> SetDeepForecast(Guid poolId, Guid itemId, string? deepOn, string? returnTo, string? symbol, CancellationToken ct)
+    {
+        var enabled = string.IsNullOrWhiteSpace(deepOn)
+            || deepOn is "1" or "true" or "True" or "on" or "yes";
+        if (deepOn is "0" or "false" or "False" or "off" or "no")
+            enabled = false;
+
+        var result = await _pools.SetDeepForecastEnabledAsync(itemId, enabled, ct);
+        TempData["Msg"] = result.Message;
+        TempData["MsgType"] = result.Ok ? "success" : "danger";
+
+        if (string.Equals(returnTo, "stock", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(symbol))
+            return RedirectToAction(nameof(Stock), new { symbol, poolId });
+
+        return RedirectToAction(nameof(Details), new { id = poolId });
+    }
+
     /// <summary>发送一条测试成交通知（用 Web 的 Alerts 配置）。</summary>
     [HttpPost]
     [ValidateAntiForgeryToken]

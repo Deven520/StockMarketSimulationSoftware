@@ -25,11 +25,29 @@ public static class PriceForecastMetrics
     /// <summary>ATR 倍数：预测高/低 = 参考价 ± ATR×倍数（基线不对称另见 TryBuildAtrBaseline）。</summary>
     public const decimal DefaultAtrMultiplier = 1.0m;
 
-    /// <summary>可达上沿：相对参考价最多 +ATR×此倍数（再与涨跌停取更严）。</summary>
-    public const decimal ReachableHighAtrMultiple = 1.35m;
+    /// <summary>可达上沿：相对参考价最多 +ATR×此倍数（再与涨跌停取更严）。默认档（已相对旧 1.35 放宽）。</summary>
+    public const decimal ReachableHighAtrMultiple = 1.8m;
 
     /// <summary>可达下沿：相对参考价最多 −ATR×此倍数。</summary>
-    public const decimal ReachableLowAtrMultiple = 1.25m;
+    public const decimal ReachableLowAtrMultiple = 1.55m;
+
+    /// <summary>提示词 capHigh 默认：ref+ATR×此倍数（再与涨跌停取更严）。</summary>
+    public const decimal ConstraintCapHighAtrMultiple = 1.6m;
+
+    /// <summary>深度预测可达上沿倍数。</summary>
+    public const decimal DeepReachableHighAtrMultiple = 3.0m;
+
+    /// <summary>深度预测可达下沿倍数。</summary>
+    public const decimal DeepReachableLowAtrMultiple = 2.4m;
+
+    /// <summary>深度预测提示词 capHigh：ref+ATR×此倍数。</summary>
+    public const decimal DeepConstraintCapHighAtrMultiple = 2.5m;
+
+    /// <summary>默认条件检索次数上限。</summary>
+    public const int DefaultSearchBudget = 1;
+
+    /// <summary>深度预测检索软上限。</summary>
+    public const int DeepSearchBudget = 6;
 
     /// <summary>做 T 软边界：卖出须进入预测区间上沿比例，买入须进入下沿比例。</summary>
     public const decimal ForecastSoftBandRatio = 0.35m;
@@ -49,9 +67,13 @@ public static class PriceForecastMetrics
     /// <summary>单次校准允许的最大均值偏差幅度（%）。</summary>
     public const decimal MaxCalibrationAdjustPct = 6m;
 
-    /// <summary>预测区间相对 ATR 的最小/最大带宽倍数。</summary>
-    public const decimal MinAtrBandMultiple = 0.55m;
-    public const decimal MaxAtrBandMultiple = 1.55m;
+    /// <summary>预测区间相对 ATR 的最小/最大带宽倍数（默认档，已相对旧 0.55/1.55 放宽）。</summary>
+    public const decimal MinAtrBandMultiple = 0.50m;
+    public const decimal MaxAtrBandMultiple = 2.20m;
+
+    /// <summary>深度预测带宽倍数。</summary>
+    public const decimal DeepMinAtrBandMultiple = 0.45m;
+    public const decimal DeepMaxAtrBandMultiple = 3.50m;
 
     /// <summary>预测视野：开盘前次日 vs 盘中当日（校准须分桶）。</summary>
     public enum ForecastHorizon
@@ -212,6 +234,60 @@ public static class PriceForecastMetrics
         return 0.72m;
     }
 
+    /// <summary>运营落盘用：默认小幅抬高 AI 权重；深度预测再抬一档。</summary>
+    public static decimal ResolveOperationalAiBlendWeight(decimal? avgCombinedAccuracyPct, bool deepForecast)
+    {
+        var w = ResolveAiBlendWeight(avgCombinedAccuracyPct);
+        return deepForecast
+            ? Math.Clamp(w + 0.28m, 0.15m, 0.92m)
+            : Math.Clamp(w + 0.12m, 0.15m, 0.85m);
+    }
+
+    /// <summary>
+    /// 检索预算：默认条件触发且最多 1 次；深度预测开启时软上限 DeepSearchBudget。
+    /// </summary>
+    public static (bool Enabled, int MaxSearches, string Reason) ResolveForecastSearchPlan(
+        bool deepForecast,
+        bool newsCatalystSuspected,
+        bool hasStockNews,
+        bool hasHotNews,
+        decimal? avgAiCombinedAccuracyPct,
+        int biasSampleCount)
+    {
+        if (deepForecast)
+            return (true, DeepSearchBudget, $"深度预测：允许多轮检索(≤{DeepSearchBudget})");
+
+        if (newsCatalystSuspected)
+            return (false, 0, "已有硬催化信号，默认跳过检索");
+
+        var thinNews = !hasStockNews && !hasHotNews;
+        var weakHistory = biasSampleCount < SoftHighTightenMinSamples
+                          || avgAiCombinedAccuracyPct is null
+                          || avgAiCombinedAccuracyPct.Value < 55m;
+
+        if (thinNews)
+            return (true, DefaultSearchBudget, $"新闻不足，条件检索×{DefaultSearchBudget}");
+        if (weakHistory)
+            return (true, DefaultSearchBudget, $"近史偏弱/样本不足，条件检索×{DefaultSearchBudget}");
+
+        return (false, 0, "新闻与近史尚可，跳过检索");
+    }
+
+    public static decimal ResolveCapHighAtrMultiple(bool deepForecast)
+        => deepForecast ? DeepConstraintCapHighAtrMultiple : ConstraintCapHighAtrMultiple;
+
+    public static decimal ResolveReachableHighAtrMultiple(bool deepForecast)
+        => deepForecast ? DeepReachableHighAtrMultiple : ReachableHighAtrMultiple;
+
+    public static decimal ResolveReachableLowAtrMultiple(bool deepForecast)
+        => deepForecast ? DeepReachableLowAtrMultiple : ReachableLowAtrMultiple;
+
+    public static decimal ResolveMinAtrBandMultiple(bool deepForecast)
+        => deepForecast ? DeepMinAtrBandMultiple : MinAtrBandMultiple;
+
+    public static decimal ResolveMaxAtrBandMultiple(bool deepForecast)
+        => deepForecast ? DeepMaxAtrBandMultiple : MaxAtrBandMultiple;
+
     /// <summary>
     /// 按 PredictedAt 相对目标日开盘划分视野。
     /// 目标日前 → NextDay；目标日 15:00 前 → SameDay；其余 Other。
@@ -278,8 +354,8 @@ public static class PriceForecastMetrics
         [property: System.Text.Json.Serialization.JsonPropertyName("note")] string? Note);
 
     /// <summary>
-    /// 由日K/报价预计算 AI 必须遵守的高低价硬顶。
-    /// capHigh = min(涨停近似, ref+ATR×1.2)；floorLow = max(跌停近似, ref−ATR×1.25)。
+    /// 由日K/报价预计算 AI 高低价软硬顶。
+    /// 默认：capHigh=min(涨停近似, ref+ATR×1.6)；深度：×2.5。仍不超过涨跌停近似。
     /// </summary>
     public static ForecastConstraints? BuildForecastConstraints(
         IEnumerable<DailyBar>? dailyBars,
@@ -287,7 +363,8 @@ public static class PriceForecastMetrics
         decimal limitCapPct,
         decimal? boardPreClose = null,
         decimal? boardLast = null,
-        int atrPeriod = DefaultAtrPeriod)
+        int atrPeriod = DefaultAtrPeriod,
+        bool deepForecast = false)
     {
         var capPct = limitCapPct > 0 ? limitCapPct : DefaultLimitCapPct;
         var bars = dailyBars?
@@ -321,6 +398,10 @@ public static class PriceForecastMetrics
 
         var limitHigh = Math.Round(refClose * (1m + capPct / 100m), 2);
         var limitLow = Math.Round(Math.Max(0.01m, refClose * (1m - capPct / 100m)), 2);
+        var capHighMult = ResolveCapHighAtrMultiple(deepForecast);
+        var reachLowMult = ResolveReachableLowAtrMultiple(deepForecast);
+        var minBand = ResolveMinAtrBandMultiple(deepForecast);
+        var maxBand = ResolveMaxAtrBandMultiple(deepForecast);
 
         decimal capHigh;
         decimal floorLow;
@@ -329,18 +410,21 @@ public static class PriceForecastMetrics
 
         if (atr is > 0)
         {
-            // 提示词默认上沿用 1.2×ATR（略严于运营可达 1.35），压虚高
-            capHigh = Math.Round(Math.Min(limitHigh, refClose + atr.Value * 1.2m), 2);
-            floorLow = Math.Round(Math.Max(limitLow, refClose - atr.Value * ReachableLowAtrMultiple), 2);
-            minWidth = Math.Round(atr.Value * MinAtrBandMultiple, 2);
-            maxWidth = Math.Round(atr.Value * MaxAtrBandMultiple, 2);
+            capHigh = Math.Round(Math.Min(limitHigh, refClose + atr.Value * capHighMult), 2);
+            floorLow = Math.Round(Math.Max(limitLow, refClose - atr.Value * reachLowMult), 2);
+            minWidth = Math.Round(atr.Value * minBand, 2);
+            maxWidth = Math.Round(atr.Value * maxBand, 2);
+            note = deepForecast
+                ? $"深度带宽 ATR×[{minBand:0.##},{maxBand:0.##}] capHigh×{capHighMult:0.##}"
+                : $"默认带宽 ATR×[{minBand:0.##},{maxBand:0.##}] capHigh×{capHighMult:0.##}";
         }
         else
         {
             degraded = true;
             note ??= "无 ATR，仅用涨跌停近似带";
-            // 弱约束：带宽约 limitCap 的一半
-            var half = Math.Round(refClose * (capPct / 100m) * 0.5m, 2);
+            // 弱约束：默认约半个涨跌停；深度约 0.75 个涨跌停
+            var halfFactor = deepForecast ? 0.75m : 0.5m;
+            var half = Math.Round(refClose * (capPct / 100m) * halfFactor, 2);
             capHigh = Math.Round(Math.Min(limitHigh, refClose + half), 2);
             floorLow = Math.Round(Math.Max(limitLow, refClose - half), 2);
             minWidth = Math.Round(Math.Max(0.01m, refClose * 0.008m), 2);
@@ -417,13 +501,14 @@ public static class PriceForecastMetrics
     }
 
     /// <summary>
-    /// 硬钳制：相对参考价涨跌停近似上沿/下沿，并将区间宽度压到 ATR×[0.6,1.8]。
+    /// 硬钳制：相对参考价涨跌停近似上沿/下沿，并将区间宽度压到 ATR 带宽（默认/深度两档）。
     /// </summary>
     public static ForecastPolicy ClampForecastToTradingBand(
         ForecastPolicy forecast,
         decimal referencePrice,
         decimal? atr,
-        decimal limitCapPct = DefaultLimitCapPct)
+        decimal limitCapPct = DefaultLimitCapPct,
+        bool deepForecast = false)
     {
         if (forecast.PredictedHigh <= 0 || forecast.PredictedLow <= 0 || referencePrice <= 0)
             return forecast;
@@ -433,6 +518,10 @@ public static class PriceForecastMetrics
         var capPct = limitCapPct > 0 ? limitCapPct : DefaultLimitCapPct;
         var maxHigh = Math.Round(referencePrice * (1m + capPct / 100m), 2);
         var minLow = Math.Round(Math.Max(0.01m, referencePrice * (1m - capPct / 100m)), 2);
+        var reachHighMult = ResolveReachableHighAtrMultiple(deepForecast);
+        var reachLowMult = ResolveReachableLowAtrMultiple(deepForecast);
+        var minBand = ResolveMinAtrBandMultiple(deepForecast);
+        var maxBand = ResolveMaxAtrBandMultiple(deepForecast);
 
         high = Math.Min(high, maxHigh);
         low = Math.Max(low, minLow);
@@ -441,15 +530,15 @@ public static class PriceForecastMetrics
         // ATR 可达包络：禁止把上沿拉到「涨停级」却远超近史波动（历史主因：高估高）
         if (atr is > 0)
         {
-            var reachHigh = Math.Round(referencePrice + atr.Value * ReachableHighAtrMultiple, 2);
-            var reachLow = Math.Round(Math.Max(0.01m, referencePrice - atr.Value * ReachableLowAtrMultiple), 2);
+            var reachHigh = Math.Round(referencePrice + atr.Value * reachHighMult, 2);
+            var reachLow = Math.Round(Math.Max(0.01m, referencePrice - atr.Value * reachLowMult), 2);
             high = Math.Min(high, Math.Min(maxHigh, reachHigh));
             low = Math.Max(low, Math.Max(minLow, reachLow));
             if (high < low) (high, low) = (low, high);
 
             var width = high - low;
-            var minW = Math.Round(atr.Value * MinAtrBandMultiple, 2);
-            var maxW = Math.Round(atr.Value * MaxAtrBandMultiple, 2);
+            var minW = Math.Round(atr.Value * minBand, 2);
+            var maxW = Math.Round(atr.Value * maxBand, 2);
             if (width < minW)
             {
                 var mid = (high + low) / 2m;
@@ -476,7 +565,7 @@ public static class PriceForecastMetrics
         forecast.PredictedHigh = high;
         forecast.PredictedLow = low;
         forecast.Rationale = (forecast.Rationale ?? string.Empty)
-            + $" | 硬钳制 ref={referencePrice:F2} cap±{capPct:0.#}% atrReach";
+            + $" | 硬钳制 ref={referencePrice:F2} cap±{capPct:0.#}% atrReach{(deepForecast ? "Deep" : "")}";
         forecast.CapHighByLimitPct = capPct;
         return forecast;
     }

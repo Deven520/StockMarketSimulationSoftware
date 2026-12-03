@@ -362,15 +362,24 @@ public class PerStockStrategyService
         var avgAiAcc = bias.AvgCombined;
         var biasSamples = bias.SampleCount;
         var limitCapHint = ResolveLimitCapPct(item.Symbol);
+        var deepForecast = item.DeepForecastEnabled;
         var atrBaseline = PriceForecastMetrics.TryBuildAtrBaseline(detail?.DailyBars, forecastTargetDate);
         var constraints = PriceForecastMetrics.BuildForecastConstraints(
             detail?.DailyBars,
             forecastTargetDate,
             limitCapHint,
             detail?.Board?.PreClose,
-            detail?.Board?.Last);
+            detail?.Board?.Last,
+            deepForecast: deepForecast);
         var errorCard = await BuildForecastErrorCardAsync(item.Symbol, ct);
         var newsCatalyst = SuspectNewsCatalyst(hotNews, stockNews);
+        var searchPlan = PriceForecastMetrics.ResolveForecastSearchPlan(
+            deepForecast,
+            newsCatalyst,
+            stockNews.Count > 0,
+            hotNews.Count > 0,
+            avgAiAcc,
+            biasSamples);
         var recentTReviews = await _dailyTReviews.LoadRecentReviewsForPromptAsync(item.Symbol, 5, ct);
         var reviewHint = recentTReviews is null
             ? "尚无每日复盘结论；按行情与对账独立迭代。"
@@ -387,22 +396,33 @@ public class PerStockStrategyService
 
         var horizonHint = forecastIsSameDay
             ? BuildSameDayForecastHint(detail?.Board)
-            : "【NextDay】隔夜跳空不确定；上沿优先靠近 ref+ATR×1.0（勿轻易顶满 capHigh）；predictedLow 勿过度低于 floorLow 内侧。";
+            : deepForecast
+                ? "【NextDay·深度】隔夜跳空与催化不确定；可在 constraints 带宽内拉开个股振幅，不必贴 1×ATR；仍 ≤capHigh / ≥floorLow。"
+                : "【NextDay】隔夜跳空不确定；上沿可在 ref+ATR×1.0～capHigh 间按催化强度选择，勿无固定窄带敷衍；predictedLow 勿过度低于 floorLow。";
 
         var degradeHint = degradedNoDaily || constraints is { Degraded: true }
             ? "降级/弱约束：须仍给出 predictedHigh/predictedLow；countsTowardAccuracy=false；勿编造虚假 ATR。"
             : "";
 
+        var searchHint = searchPlan.Enabled
+            ? deepForecast
+                ? $"【检索】深度预测：可用 webSearch 查该股/板块近期催化与风险，最多 {searchPlan.MaxSearches} 次；结合 payload 日K与新闻后给高低价；禁止改仓库文件。"
+                : $"【检索】条件触发：最多 webSearch {searchPlan.MaxSearches} 次（{searchPlan.Reason}）；优先查该股短讯/公告；结合 payload 后输出；禁止改仓库。"
+            : $"【检索】本次不启用 webSearch（{searchPlan.Reason}）；仅依据 payload 内日K/新闻/约束预测。";
+
         var forecastPrompt =
             $"【ForecastOnly】为 {item.Symbol} {item.Name} 预测{forecastDayLabel} {forecastTargetDate:yyyy-MM-dd} 最高/最低价（元）。" +
-            $"本次视野={forecastScopeKey}。{horizonHint}" +
-            $"必须严格遵守 payload.forecastConstraints：predictedHigh∈[refClose,capHigh]，predictedLow∈[floorLow,refClose]，width∈[minWidth,maxWidth]（degraded 时可略放宽但仍须有理）。" +
+            $"本次视野={forecastScopeKey}；深度预测={(deepForecast ? "开" : "关")}。{horizonHint}" +
+            $"遵守 payload.forecastConstraints：predictedHigh∈[refClose,capHigh]，predictedLow∈[floorLow,refClose]，width∈[minWidth,maxWidth]（degraded 时可略放宽但仍须有理）。" +
             $"输出 JSON：{{analysis, forecast:{{forDate,predictedHigh,predictedLow,source:ai,countsTowardAccuracy:{(countTowardAcc ? "true" : "false")},softBandMode:softPrefer,capHighByLimitPct:{limitCapHint:0.#},work:{{ref,atr,capHigh,floorLow,chosenHigh,chosenLow}},rationale}}}}。" +
-            $"rationale 必须引用 constraints 中的数字；禁止「震荡上沿/下沿」空话。" +
+            $"rationale 必须引用 constraints 数字；若检索过须简述依据；禁止「震荡上沿/下沿」空话。" +
             (newsCatalyst
-                ? "新闻疑似硬催化：上沿可相对 ATR 略放宽，但仍 ≤ capHigh。"
-                : "无明显硬催化：禁止把上沿拉近涨停，必须落在 constraints 带宽内。") +
+                ? "新闻疑似硬催化：上沿可相对 ATR 更积极，但仍 ≤ capHigh。"
+                : deepForecast
+                    ? "无明显硬催化：仍可按波动给合理振幅，但禁止无依据顶满涨停。"
+                    : "无明显硬催化：禁止把上沿无依据拉近涨停，落在 constraints 带宽内。") +
             "目标收益仅供风险偏好参考，禁止为凑收益拉宽区间。" +
+            searchHint +
             calibrationHint +
             (errorCard is null ? "" : "请消化 forecastErrorCard.primaryError 与近史对拍表。") +
             degradeHint;
@@ -451,6 +471,14 @@ public class PerStockStrategyService
             forecastConstraints = constraints,
             forecastErrorCard = errorCard,
             atrBaselineHint = atrBaseline,
+            deepForecast,
+            forecastSearch = new
+            {
+                enabled = searchPlan.Enabled,
+                maxSearches = searchPlan.MaxSearches,
+                reason = searchPlan.Reason,
+                tools = searchPlan.Enabled ? new[] { "webSearch" } : Array.Empty<string>()
+            },
             forecastTargetDate = forecastTargetDate.ToString("yyyy-MM-dd"),
             forecastScope = forecastScopeKey,
             forecastRule = "交易日且本地时间<15:00预测当日高低；否则预测下一交易日高低；占位不得计入准确率",
@@ -507,7 +535,18 @@ public class PerStockStrategyService
                 atrBaseline,
                 bias,
                 forecastTargetDate,
-                item.Symbol);
+                item.Symbol,
+                deepForecast);
+            if (policy.Forecast is not null)
+            {
+                var searchNote = searchPlan.Enabled
+                    ? $"检索≤{searchPlan.MaxSearches}（{searchPlan.Reason}）"
+                    : $"无检索（{searchPlan.Reason}）";
+                var modeNote = deepForecast ? "深度预测" : "默认预测";
+                policy.Forecast.Rationale = string.IsNullOrWhiteSpace(policy.Forecast.Rationale)
+                    ? $"{modeNote} | {searchNote}"
+                    : $"{policy.Forecast.Rationale} | {modeNote} | {searchNote}";
+            }
             if ((degradedNoDaily || constraints is { Degraded: true }) && policy.Forecast is not null)
             {
                 policy.Forecast.CountsTowardAccuracy = false;
@@ -612,7 +651,8 @@ public class PerStockStrategyService
                     atrBaseline,
                     bias,
                     forecastTargetDate,
-                    item.Symbol);
+                    item.Symbol,
+                    deepForecast);
             }
 
             await AbsorbExecutableReviewHintsAsync(policy, item.Symbol, ct);
@@ -1182,7 +1222,8 @@ public class PerStockStrategyService
         ForecastPolicy? atrBaseline,
         ForecastBiasStats bias,
         DateTime forecastTargetDate,
-        string? symbol = null)
+        string? symbol = null,
+        bool deepForecast = false)
     {
         var target = forecastTargetDate.Date.ToString("yyyy-MM-dd");
         ForecastPolicy? operational = null;
@@ -1232,17 +1273,25 @@ public class PerStockStrategyService
             refPrice ??= (operational.PredictedHigh + operational.PredictedLow) / 2m;
             if (refPrice is > 0)
                 operational = PriceForecastMetrics.ClampForecastToTradingBand(
-                    operational, refPrice.Value, atr, limitCap);
+                    operational, refPrice.Value, atr, limitCap, deepForecast);
 
-            if (atrBaseline is not null)
+            if (atrBaseline is not null && !deepForecast)
             {
-                // AI 若长期不如 ATR，进一步压 AI 权重
-                var w = PriceForecastMetrics.ResolveAiBlendWeight(avgAiAcc);
+                // AI 若长期不如 ATR，进一步压 AI 权重（深度预测跳过融合，保留 AI 振幅）
+                var w = PriceForecastMetrics.ResolveOperationalAiBlendWeight(avgAiAcc, deepForecast: false);
                 if (bias.AtrAvgCombined is { } atrAcc && avgAiAcc is { } aiAcc && aiAcc + 3m < atrAcc)
-                    w = Math.Min(w, 0.35m);
+                    w = Math.Min(w, 0.42m);
                 operational = PriceForecastMetrics.BlendAiWithAtr(operational, atrBaseline, w);
                 operational = PriceForecastMetrics.ClampForecastToTradingBand(
-                    operational, refPrice ?? (operational.PredictedHigh + operational.PredictedLow) / 2m, atr, limitCap);
+                    operational,
+                    refPrice ?? (operational.PredictedHigh + operational.PredictedLow) / 2m,
+                    atr,
+                    limitCap,
+                    deepForecast: false);
+            }
+            else if (deepForecast)
+            {
+                operational.Rationale = (operational.Rationale ?? string.Empty) + " | 深度预测跳过ATR融合";
             }
 
             operational.RecentCombinedAccuracyPct = avgAiAcc;

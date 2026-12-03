@@ -194,6 +194,26 @@ public sealed class CursorSdkAiClient : ICursorAiClient
 
         var model = _configuration.GetValue<string>("AI:Cursor:Model") ?? "composer-2.5";
         var timeoutSec = _configuration.GetValue("AI:Cursor:TimeoutSeconds", 180);
+        // ForecastOnly（尤其深度/条件检索）明显慢于纯文本；优先用 ForecastTimeoutSeconds
+        if (string.Equals(type, "ForecastOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            var deep = LooksLikeDeepForecast(payloadJson);
+            var search = LooksLikeForecastSearchEnabled(payloadJson);
+            var forecastTimeout = _configuration.GetValue("AI:Cursor:ForecastTimeoutSeconds", 0);
+            if (forecastTimeout > 0)
+                timeoutSec = Math.Max(timeoutSec, forecastTimeout);
+            else if (deep)
+                timeoutSec = Math.Max(timeoutSec, 600);
+            else if (search)
+                timeoutSec = Math.Max(timeoutSec, 360);
+            else
+                timeoutSec = Math.Max(timeoutSec, 240);
+
+            _logger?.LogInformation(
+                "ForecastOnly timeout={Timeout}s deep={Deep} search={Search}",
+                timeoutSec, deep, search);
+        }
+
         var apiKey = ResolveApiKey();
 
         var task = new Dictionary<string, object?>
@@ -215,6 +235,38 @@ public sealed class CursorSdkAiClient : ICursorAiClient
             timeoutSec,
             ct,
             extraEnv: new Dictionary<string, string> { ["STOCKSIM_CURSOR_MODEL"] = model });
+    }
+
+    private static bool LooksLikeForecastSearchEnabled(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (!doc.RootElement.TryGetProperty("forecastSearch", out var fs)) return false;
+            if (fs.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True) return true;
+            if (fs.TryGetProperty("maxSearches", out var ms) && ms.TryGetInt32(out var n) && n > 0) return true;
+        }
+        catch
+        {
+            /* ignore */
+        }
+
+        return false;
+    }
+
+    private static bool LooksLikeDeepForecast(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            return doc.RootElement.TryGetProperty("deepForecast", out var d) && d.ValueKind == JsonValueKind.True;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void EnsureBridgeInstalled()

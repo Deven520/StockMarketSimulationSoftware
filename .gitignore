@@ -16,6 +16,10 @@ app.db
 # 团队共享主库经 Git LFS 跟踪（见 .gitattributes）；不含 -wal/-shm
 !src/StockSim.Web/stocksim.db
 
+# Git LFS 误写到仓库根的目录（真实对象在 .git/lfs、.git/hooks）
+/hooks/
+/lfs/
+
 ## Local publish output (deploy via scripts, do not version binaries)
 publish/
 

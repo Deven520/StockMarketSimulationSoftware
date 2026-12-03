@@ -66,4 +66,9 @@ public class StockPoolItem : AuditedEntity
 
     /// <summary>策略成交时是否推送通知（微信 Webhook / PushPlus 等）。</summary>
     public bool NotifyOnTrade { get; set; }
+
+    /// <summary>
+    /// 深度高低价预测：放宽约束、允许多轮 webSearch（软上限）；关闭时为默认条件检索≤1 次。
+    /// </summary>
+    public bool DeepForecastEnabled { get; set; }
 }

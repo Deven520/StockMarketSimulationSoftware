@@ -3,7 +3,8 @@
                "Cursor":  {
                               "Enabled":  true,
                               "Model":  "composer-2.5",
-                              "TimeoutSeconds":  180,
+                              "TimeoutSeconds":  300,
+                              "ForecastTimeoutSeconds":  600,
                               "FallbackToPlaceholder":  true,
                               "NodeExecutable":  "D:\\Projects\\StockMarketWeb\\StockMarketSimulationSoftware\\tools\\node\\node.exe",
                               "BridgeDirectory":  "adapters/cursor-agent-bridge",

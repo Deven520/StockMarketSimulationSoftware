@@ -161,6 +161,7 @@ public static class DbInitializer
                 await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "AvailableCash", "TEXT");
                 // SQLite：布尔用 INTEGER；避免 NOT NULL 在部分旧库 ALTER 失败
                 await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "NotifyOnTrade", "INTEGER DEFAULT 0");
+                await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "DeepForecastEnabled", "INTEGER DEFAULT 0");
                 await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "AllowTFromDate", "TEXT");
                 await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "TradeStyle", "INTEGER NOT NULL DEFAULT 1");
                 await TryAddSqliteColumnAsync(db, "AppStockPoolItems", "PredictedRiseDate", "TEXT NULL");
@@ -195,6 +196,7 @@ public static class DbInitializer
                     IF COL_LENGTH('AppStockPoolItems', 'InitialCash') IS NULL ALTER TABLE AppStockPoolItems ADD InitialCash decimal(18,2) NOT NULL DEFAULT 200000;
                     IF COL_LENGTH('AppStockPoolItems', 'AvailableCash') IS NULL ALTER TABLE AppStockPoolItems ADD AvailableCash decimal(18,2) NOT NULL DEFAULT 200000;
                     IF COL_LENGTH('AppStockPoolItems', 'NotifyOnTrade') IS NULL ALTER TABLE AppStockPoolItems ADD NotifyOnTrade bit NOT NULL DEFAULT 0;
+                    IF COL_LENGTH('AppStockPoolItems', 'DeepForecastEnabled') IS NULL ALTER TABLE AppStockPoolItems ADD DeepForecastEnabled bit NOT NULL DEFAULT 0;
                     IF COL_LENGTH('AppStockPoolItems', 'AllowTFromDate') IS NULL ALTER TABLE AppStockPoolItems ADD AllowTFromDate datetime2 NULL;
                     IF COL_LENGTH('AppStockPoolItems', 'TradeStyle') IS NULL ALTER TABLE AppStockPoolItems ADD TradeStyle int NOT NULL DEFAULT 1;
                     IF COL_LENGTH('AppStockPoolItems', 'PredictedRiseDate') IS NULL ALTER TABLE AppStockPoolItems ADD PredictedRiseDate datetime2 NULL;
