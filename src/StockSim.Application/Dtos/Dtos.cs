@@ -338,7 +338,11 @@ public record PoolReturnPointDto(
     int TradeCount,
     decimal WinRate,
     decimal? AvailableCash = null,
-    decimal? PositionCost = null);
+    decimal? PositionCost = null,
+    /// <summary>日终权益 = 现金 + 持股×收盘价。</summary>
+    decimal? Equity = null,
+    /// <summary>日终持股市值（收盘价）。</summary>
+    decimal? PositionMarketValue = null);
 
 public record AiJobDto(
     Guid Id,

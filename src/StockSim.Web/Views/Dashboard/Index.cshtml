@@ -27,7 +27,7 @@
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
             <div>
                 <h4 class="mb-0">个股收益曲线</h4>
-                <div class="text-muted small">Y=累计已实现收益率%（相对每股初始资金）· X=交易日 · 悬停查看明细</div>
+                <div class="text-muted small">Y=账户权益收益率%（现金+收盘市值−初始资金）/初始 · X=交易日 · 含浮动盈亏 · 悬停查看明细</div>
             </div>
             <div class="btn-group btn-group-sm" role="group" aria-label="收益曲线筛选">
                 <button type="button" class="btn btn-outline-secondary active" data-return-filter="all">全部</button>
@@ -147,13 +147,13 @@
           let html = `<div style="font-weight:600;margin-bottom:6px;">${date}</div>`;
           html += `<div style="margin:6px 0 2px;">${item.marker}<b>${item.seriesName}</b> · ${styleLabel}</div>`;
           html += `<div style="padding-left:16px;line-height:1.5;">`;
-          html += `收益率：<b>${fmtPct(p.returnPct)}</b><br/>`;
-          html += `累计盈亏：${fmtNum(p.cumRealizedPnL, 2)}<br/>`;
-          html += `当日盈亏：${fmtNum(p.dayRealizedPnL, 2)} · 费用 ${fmtNum(p.dayFees, 2)}<br/>`;
+          html += `权益收益率：<b>${fmtPct(p.returnPct)}</b><br/>`;
+          html += `日终权益：${fmtNum(p.equity, 2)} · 相对初始：${fmtNum(p.cumRealizedPnL, 2)}<br/>`;
+          html += `当日权益变动：${fmtNum(p.dayRealizedPnL, 2)} · 费用 ${fmtNum(p.dayFees, 2)}<br/>`;
           html += `成交 ${p.tradeCount ?? 0} 笔 · 胜率 ${((p.winRate || 0) * 100).toFixed(1)}%<br/>`;
           html += `初始资金：${fmtNum(m.initialCash, 0)}`;
-          if (p.availableCash != null || p.positionCost != null) {
-            html += `<br/>可用现金：${fmtNum(p.availableCash, 2)} · 持仓成本：${fmtNum(p.positionCost, 2)}`;
+          if (p.availableCash != null || p.positionMarketValue != null || p.positionCost != null) {
+            html += `<br/>现金：${fmtNum(p.availableCash, 2)} · 市值：${fmtNum(p.positionMarketValue ?? p.positionCost, 2)}`;
           }
           html += `</div>`;
           return html;

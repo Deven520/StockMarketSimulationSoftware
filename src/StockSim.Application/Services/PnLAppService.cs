@@ -2,14 +2,21 @@ using Microsoft.EntityFrameworkCore;
 using StockSim.Application.Dtos;
 using StockSim.Domain.Entities;
 using StockSim.Domain.Enums;
+using StockSim.Domain.MarketData;
+using StockSim.Domain.Trading;
 
 namespace StockSim.Application.Services;
 
 public class PnLAppService
 {
     private readonly IStockSimDataStore _db;
+    private readonly IStockDetailProvider _details;
 
-    public PnLAppService(IStockSimDataStore db) => _db = db;
+    public PnLAppService(IStockSimDataStore db, IStockDetailProvider details)
+    {
+        _db = db;
+        _details = details;
+    }
 
     public async Task SettleAsync(DateTime tradeDate, CancellationToken ct = default)
     {
@@ -17,24 +24,50 @@ public class PnLAppService
         var existing = await _db.DailyPnLs.Where(x => x.TradeDate == date).ToListAsync(ct);
         _db.DailyPnLs.RemoveRange(existing);
 
-        var trades = await _db.Trades.Where(t => t.TradeDate == date).ToListAsync(ct);
-        var accountIds = trades.Select(t => t.SimAccountId).Distinct().ToList();
-        var positions = await _db.Positions
-            .Where(p => accountIds.Contains(p.SimAccountId))
+        var dayTrades = await _db.Trades.Where(t => t.TradeDate == date).ToListAsync(ct);
+        if (dayTrades.Count == 0)
+        {
+            await _db.SaveChangesAsync(ct);
+            return;
+        }
+
+        var symbols = dayTrades
+            .Select(t => t.Symbol)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // 用截止当日的全部成交重建日终持仓，避免用「当前仓」逆推历史日
+        var history = await _db.Trades
+            .Where(t => t.TradeDate <= date && symbols.Contains(t.Symbol))
+            .OrderBy(t => t.TradeDate)
+            .ThenBy(t => t.TradedAt)
+            .ThenBy(t => t.CreationTime)
             .ToListAsync(ct);
 
-        var groups = trades.GroupBy(t => new { t.SimAccountId, t.StockPoolId, t.StrategyDefinitionId, t.Symbol });
+        var eodByKey = new Dictionary<string, (int Qty, decimal AvgCost)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var g in history.GroupBy(t => $"{t.SimAccountId}|{t.Symbol}", StringComparer.OrdinalIgnoreCase))
+        {
+            var cash = 0m;
+            var qty = 0;
+            var costTotal = 0m;
+            foreach (var t in g)
+            {
+                EquityCurveMath.ApplyTrade(
+                    ref cash, ref qty, ref costTotal,
+                    t.Side, t.Price, t.Quantity, t.TotalFee);
+            }
 
+            eodByKey[g.Key] = (qty, EquityCurveMath.AvgCost(qty, costTotal));
+        }
+
+        var groups = dayTrades.GroupBy(t => new { t.SimAccountId, t.StockPoolId, t.StrategyDefinitionId, t.Symbol });
         foreach (var g in groups)
         {
-            var pos = positions.FirstOrDefault(p =>
-                p.SimAccountId == g.Key.SimAccountId
-                && string.Equals(p.Symbol, g.Key.Symbol, StringComparison.OrdinalIgnoreCase));
-            var dayTrades = g.OrderBy(t => t.TradedAt).ThenBy(t => t.CreationTime).ToList();
-            var (realized, winRate) = ComputeRealizedPnL(
-                dayTrades,
-                pos?.Quantity ?? 0,
-                pos?.AvgCost ?? 0);
+            var key = $"{g.Key.SimAccountId}|{g.Key.Symbol}";
+            eodByKey.TryGetValue(key, out var eod);
+            var ordered = g.OrderBy(t => t.TradedAt).ThenBy(t => t.CreationTime).ToList();
+            var (realized, winRate) = ComputeRealizedPnL(ordered, eod.Qty, eod.AvgCost);
             var fees = g.Sum(x => x.TotalFee);
 
             _db.DailyPnLs.Add(new DailyPnL
@@ -52,6 +85,28 @@ public class PnLAppService
         }
 
         await _db.SaveChangesAsync(ct);
+    }
+
+    /// <summary>按成交日重算历史 DailyPnL（含当日）。</summary>
+    public async Task<int> ResettleHistoryAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        CancellationToken ct = default)
+    {
+        var q = _db.Trades.AsQueryable();
+        if (from.HasValue) q = q.Where(t => t.TradeDate >= from.Value.Date);
+        if (to.HasValue) q = q.Where(t => t.TradeDate <= to.Value.Date);
+
+        var dates = await q
+            .Select(t => t.TradeDate)
+            .Distinct()
+            .OrderBy(d => d)
+            .ToListAsync(ct);
+
+        foreach (var d in dates)
+            await SettleAsync(d.Date, ct);
+
+        return dates.Count;
     }
 
     /// <summary>
@@ -195,7 +250,7 @@ public class PnLAppService
             foreach (var i in poolNames)
             {
                 if (!string.IsNullOrWhiteSpace(i.Name))
-                    nameBySymbol[i.Symbol] = i.Name; // 池内名称优先
+                    nameBySymbol[i.Symbol] = i.Name;
             }
         }
 
@@ -219,7 +274,7 @@ public class PnLAppService
 
     public async Task<DashboardDto> GetDashboardAsync(CancellationToken ct = default)
     {
-        // 打开总览时重算当日盈亏，纠正历史错误口径（卖出额−买入额）
+        // 当日结算；历史日结在收益曲线加载时 ResettleHistoryAsync 全量纠正
         await SettleAsync(DateTime.Today, ct);
 
         var account = await _db.Accounts.Include(a => a.Positions).FirstAsync(ct);
@@ -239,15 +294,26 @@ public class PnLAppService
         var symbols = items.Select(i => i.Symbol).ToList();
         var symbolSet = symbols.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // 池内可用现金（每股 AvailableCash 合计）
         var cash = items.Sum(i => i.AvailableCash);
         var initialCash = items.Sum(i => i.InitialCash);
 
-        // 池内持仓成本市值
         var positions = account.Positions
             .Where(p => symbolSet.Contains(p.Symbol))
             .ToList();
-        var mv = positions.Sum(p => p.AvgCost * p.Quantity);
+
+        // 卡片持仓改为尽量盯市：有轻量报价用最新价，否则回退成本
+        var lightQuotes = symbols.Count == 0
+            ? Array.Empty<LightStockQuote>()
+            : await _details.GetLightQuotesAsync(symbols, ct);
+        var lastBySymbol = lightQuotes
+            .Where(q => q.Last > 0)
+            .ToDictionary(q => q.Symbol, q => q.Last, StringComparer.OrdinalIgnoreCase);
+
+        var mv = positions.Sum(p =>
+        {
+            var px = lastBySymbol.TryGetValue(p.Symbol, out var last) ? last : p.AvgCost;
+            return px * p.Quantity;
+        });
 
         var todayPnLRows = await _db.DailyPnLs
             .Where(x => x.TradeDate == DateTime.Today
@@ -278,7 +344,7 @@ public class PnLAppService
     }
 
     /// <summary>
-    /// 池内个股收益序列：累计已实现盈亏 / 初始资金 × 100；无成交日沿用前值。
+    /// 池内个股收益序列：日终权益=现金+持股×收盘价；收益率=(权益−初始)/初始×100。
     /// </summary>
     public async Task<PoolReturnSeriesDto> GetPoolReturnSeriesAsync(
         Guid? poolId = null,
@@ -302,89 +368,210 @@ public class PnLAppService
         if (items.Count == 0)
             return new PoolReturnSeriesDto(Array.Empty<string>(), Array.Empty<PoolReturnSeriesLineDto>());
 
-        var symbols = items.Select(i => i.Symbol).ToList();
-        var account = await _db.Accounts.Include(a => a.Positions).FirstOrDefaultAsync(ct);
-        var posBySymbol = account?.Positions
-            .Where(p => symbols.Contains(p.Symbol))
-            .ToDictionary(p => p.Symbol, p => p, StringComparer.OrdinalIgnoreCase)
-            ?? new Dictionary<string, Position>(StringComparer.OrdinalIgnoreCase);
+        // 曲线打开前先重算区间内（及之前）已实现日结，保证悬停「当日已实现」与表一致
+        await ResettleHistoryAsync(to: toDate, ct: ct);
 
-        // 含区间前累计，保证区间内起点正确
+        var symbols = items.Select(i => i.Symbol).ToList();
+        var allTrades = await _db.Trades
+            .Where(t => symbols.Contains(t.Symbol)
+                        && t.TradeDate <= toDate
+                        && (t.StockPoolId == null || t.StockPoolId == pool.Id))
+            .OrderBy(t => t.TradeDate)
+            .ThenBy(t => t.TradedAt)
+            .ThenBy(t => t.CreationTime)
+            .ToListAsync(ct);
+
         var allPnls = await _db.DailyPnLs
             .Where(x => x.Symbol != null
                         && symbols.Contains(x.Symbol)
                         && x.TradeDate <= toDate
                         && ((x.StockPoolId != null && x.StockPoolId == pool.Id)
                             || symbols.Contains(x.Symbol)))
-            .OrderBy(x => x.TradeDate)
             .ToListAsync(ct);
 
-        var dates = allPnls
-            .Where(x => x.TradeDate >= fromDate)
-            .Select(x => x.TradeDate.Date)
-            .Distinct()
-            .OrderBy(d => d)
-            .ToList();
-
-        // 若区间内无结算记录，仍给出今日点（便于空池预览）
-        if (dates.Count == 0 && toDate >= DateTime.Today && fromDate <= DateTime.Today)
-            dates.Add(DateTime.Today);
-
-        var dateLabels = dates.Select(d => d.ToString("yyyy-MM-dd")).ToList();
-        var lines = new List<PoolReturnSeriesLineDto>(items.Count);
+        var closeBySymbol = new Dictionary<string, Dictionary<DateTime, decimal>>(StringComparer.OrdinalIgnoreCase);
+        var lastLiveBySymbol = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var item in items)
         {
+            try
+            {
+                var detail = await _details.GetDetailAsync(item.Symbol, item.Name, ct);
+                var map = new Dictionary<DateTime, decimal>();
+                if (detail?.DailyBars is { Count: > 0 })
+                {
+                    foreach (var b in detail.DailyBars.Where(b => b.Close > 0))
+                        map[b.Date.Date] = b.Close;
+                }
+
+                if (detail?.Board is { Last: > 0 })
+                    lastLiveBySymbol[item.Symbol] = detail.Board.Last;
+
+                closeBySymbol[item.Symbol] = map;
+            }
+            catch
+            {
+                closeBySymbol[item.Symbol] = new Dictionary<DateTime, decimal>();
+            }
+        }
+
+        var dateSet = new SortedSet<DateTime>();
+        foreach (var map in closeBySymbol.Values)
+        {
+            foreach (var d in map.Keys)
+            {
+                if (d >= fromDate && d <= toDate)
+                    dateSet.Add(d);
+            }
+        }
+
+        foreach (var t in allTrades)
+        {
+            var d = t.TradeDate.Date;
+            if (d >= fromDate && d <= toDate)
+                dateSet.Add(d);
+        }
+
+        if (dateSet.Count == 0 && toDate >= DateTime.Today && fromDate <= DateTime.Today)
+            dateSet.Add(DateTime.Today);
+
+        // 今日未收盘：确保有今日点，用最新价盯市
+        if (toDate >= DateTime.Today && fromDate <= DateTime.Today)
+            dateSet.Add(DateTime.Today);
+
+        var dates = dateSet.ToList();
+        var dateLabels = dates.Select(d => d.ToString("yyyy-MM-dd")).ToList();
+        var lines = new List<PoolReturnSeriesLineDto>(items.Count);
+        var posBySymbol = (await _db.Positions.AsNoTracking()
+                .Where(p => symbols.Contains(p.Symbol))
+                .ToListAsync(ct))
+            .GroupBy(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in items)
+        {
+            var initial = item.InitialCash > 0 ? item.InitialCash : StockPoolAppService.DefaultPerStockCash;
+            var symbolTrades = allTrades
+                .Where(t => string.Equals(t.Symbol, item.Symbol, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            closeBySymbol.TryGetValue(item.Symbol, out var closes);
+            closes ??= new Dictionary<DateTime, decimal>();
+
             var symbolPnls = allPnls
                 .Where(x => string.Equals(x.Symbol, item.Symbol, StringComparison.OrdinalIgnoreCase))
                 .GroupBy(x => x.TradeDate.Date)
-                .Select(g => new
-                {
-                    Date = g.Key,
-                    Realized = g.Sum(x => x.RealizedPnL),
-                    Fees = g.Sum(x => x.Fees),
-                    TradeCount = g.Sum(x => x.TradeCount),
-                    WinRate = g.Average(x => x.WinRate)
-                })
-                .OrderBy(x => x.Date)
-                .ToList();
+                .ToDictionary(
+                    g => g.Key,
+                    g => new
+                    {
+                        Realized = g.Sum(x => x.RealizedPnL),
+                        Fees = g.Sum(x => x.Fees),
+                        TradeCount = g.Sum(x => x.TradeCount),
+                        WinRate = g.Average(x => x.WinRate)
+                    });
 
-            var byDate = symbolPnls.ToDictionary(x => x.Date, x => x);
-            var initial = item.InitialCash > 0 ? item.InitialCash : StockPoolAppService.DefaultPerStockCash;
+            var cash = initial;
+            var qty = 0;
+            var costTotal = 0m;
+            decimal? lastClose = null;
+            var tradeIdx = 0;
 
-            // 区间前累计
-            var cum = symbolPnls.Where(x => x.Date < fromDate).Sum(x => x.Realized);
-            decimal? lastReturn = initial == 0 ? null : Math.Round(cum / initial * 100m, 4);
+            // 区间前成交先回放到起点
+            while (tradeIdx < symbolTrades.Count && symbolTrades[tradeIdx].TradeDate.Date < fromDate)
+            {
+                var t = symbolTrades[tradeIdx++];
+                EquityCurveMath.ApplyTrade(
+                    ref cash, ref qty, ref costTotal,
+                    t.Side, t.Price, t.Quantity, t.TotalFee);
+                lastClose = t.Price;
+            }
+
+            if (closes.Count > 0)
+            {
+                var preClose = closes
+                    .Where(kv => kv.Key < fromDate)
+                    .OrderByDescending(kv => kv.Key)
+                    .Select(kv => (decimal?)kv.Value)
+                    .FirstOrDefault();
+                if (preClose is > 0)
+                    lastClose = preClose;
+            }
+
+            var prevEquity = EquityCurveMath.Equity(cash, qty, lastClose ?? 0m);
             var points = new List<PoolReturnPointDto>(dates.Count);
-
-            posBySymbol.TryGetValue(item.Symbol, out var pos);
-            var positionCost = pos is null ? 0m : Math.Round(pos.AvgCost * pos.Quantity, 2);
 
             foreach (var day in dates)
             {
-                decimal dayRealized = 0, dayFees = 0, winRate = 0;
-                var tradeCount = 0;
-                if (byDate.TryGetValue(day, out var row))
+                while (tradeIdx < symbolTrades.Count && symbolTrades[tradeIdx].TradeDate.Date <= day)
                 {
-                    dayRealized = row.Realized;
-                    dayFees = row.Fees;
-                    tradeCount = row.TradeCount;
-                    winRate = row.WinRate;
-                    cum += dayRealized;
-                    lastReturn = initial == 0 ? null : Math.Round(cum / initial * 100m, 4);
+                    var t = symbolTrades[tradeIdx++];
+                    EquityCurveMath.ApplyTrade(
+                        ref cash, ref qty, ref costTotal,
+                        t.Side, t.Price, t.Quantity, t.TotalFee);
+                    lastClose = t.Price;
                 }
 
-                var isToday = day == DateTime.Today;
+                decimal mark;
+                if (day == DateTime.Today
+                    && lastLiveBySymbol.TryGetValue(item.Symbol, out var live)
+                    && live > 0)
+                {
+                    mark = live;
+                }
+                else if (closes.TryGetValue(day, out var c) && c > 0)
+                {
+                    mark = c;
+                }
+                else
+                {
+                    mark = lastClose ?? 0m;
+                }
+
+                if (mark > 0)
+                    lastClose = mark;
+
+                // 末日点尽量贴齐账面可用现金/当前持仓（避免回放与调账偏差）
+                var pointCash = cash;
+                var pointQty = qty;
+                var pointCostTotal = costTotal;
+                if (day == dates[^1])
+                {
+                    pointCash = item.AvailableCash;
+                    if (posBySymbol.TryGetValue(item.Symbol, out var pos))
+                    {
+                        pointQty = pos.Quantity;
+                        pointCostTotal = pos.AvgCost * pos.Quantity;
+                        if (mark <= 0 && pos.AvgCost > 0)
+                            mark = pos.AvgCost;
+                    }
+                }
+
+                var equity = EquityCurveMath.Equity(pointCash, pointQty, mark);
+                var ret = EquityCurveMath.ReturnPct(equity, initial);
+                var dayMtm = Math.Round(equity - prevEquity, 2);
+                prevEquity = equity;
+
+                symbolPnls.TryGetValue(day, out var pnlRow);
+                var dayFees = pnlRow?.Fees ?? 0m;
+                var tradeCount = pnlRow?.TradeCount ?? 0;
+                var winRate = pnlRow?.WinRate ?? 0m;
+                var dayPnL = (pointQty > 0 || tradeCount > 0 || Math.Abs(dayMtm) > 0.0001m)
+                    ? dayMtm
+                    : (pnlRow?.Realized ?? 0m);
+
+                var mv = Math.Round(Math.Max(0, pointQty) * Math.Max(0, mark), 2);
                 points.Add(new PoolReturnPointDto(
                     day.ToString("yyyy-MM-dd"),
-                    lastReturn,
-                    Math.Round(dayRealized, 2),
-                    Math.Round(cum, 2),
+                    ret,
+                    dayPnL,
+                    Math.Round(equity - initial, 2),
                     Math.Round(dayFees, 2),
                     tradeCount,
                     Math.Round(winRate, 4),
-                    isToday ? Math.Round(item.AvailableCash, 2) : null,
-                    isToday ? positionCost : null));
+                    Math.Round(pointCash, 2),
+                    Math.Round(EquityCurveMath.AvgCost(pointQty, pointCostTotal) * pointQty, 2),
+                    equity,
+                    mv));
             }
 
             lines.Add(new PoolReturnSeriesLineDto(
