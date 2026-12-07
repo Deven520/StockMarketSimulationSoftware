@@ -168,7 +168,10 @@ public class StrategyEngineService
                 runtime.PathReason = pathReason;
 
                 var playbook = PathPlaybookResolver.Resolve(regime, policy.Path);
-                playbook = PathPlaybookResolver.ApplyIndexFilter(playbook, regime, indexChangePct);
+                var bounceFromLow = PathPlaybookResolver.BounceFromDayLowPct(snap.Last, snap.DayLow);
+                var aboveVwap = snap.Vwap > 0 && snap.Last >= snap.Vwap;
+                playbook = PathPlaybookResolver.ApplyIndexFilter(
+                    playbook, regime, indexChangePct, bounceFromLow, aboveVwap);
 
                 var overrides = _adaptive.Adjust(policy, runtime, snap, now, playbook);
                 var effective = policy.ToEffective(overrides);

@@ -205,10 +205,43 @@ public class TReviewOptimizationsTests
     {
         var pb = PathPlaybookResolver.Resolve(IntradayPathRegime.LowOpenLowGo);
         Assert.True(pb.BlockNewT);
+        // 门槛降至 0.3%：轻反弹即可解禁小仓正T
         var unlocked = PathPlaybookResolver.ApplyIndexFilter(
-            pb, IntradayPathRegime.LowOpenLowGo, indexChangePct: 0.8m);
+            pb, IntradayPathRegime.LowOpenLowGo, indexChangePct: 0.35m);
         Assert.False(unlocked.BlockNewT);
+        Assert.Equal("mean_reversion", unlocked.Style);
         Assert.Contains("ReboundUnlock", unlocked.Label);
+    }
+
+    [Fact]
+    public void LowOpenLowGo_Stock_Bounce_Unlocks_Without_Index()
+    {
+        var pb = PathPlaybookResolver.Resolve(IntradayPathRegime.LowOpenLowGo);
+        Assert.True(pb.BlockNewT);
+        var unlocked = PathPlaybookResolver.ApplyIndexFilter(
+            pb,
+            IntradayPathRegime.LowOpenLowGo,
+            indexChangePct: null,
+            bounceFromDayLowPct: 1.2m,
+            aboveVwap: true);
+        Assert.False(unlocked.BlockNewT);
+        Assert.Equal("mean_reversion", unlocked.Style);
+        Assert.Contains("BounceUnlock", unlocked.Label);
+        Assert.True(unlocked.SizeScale <= 0.6m);
+    }
+
+    [Fact]
+    public void LowOpenLowGo_Bounce_Overrides_Deep_Index_Block()
+    {
+        var pb = PathPlaybookResolver.Resolve(IntradayPathRegime.LowOpenLowGo);
+        var unlocked = PathPlaybookResolver.ApplyIndexFilter(
+            pb,
+            IntradayPathRegime.LowOpenLowGo,
+            indexChangePct: -1.2m,
+            bounceFromDayLowPct: 1.6m,
+            aboveVwap: false);
+        Assert.False(unlocked.BlockNewT);
+        Assert.Contains("BounceUnlock", unlocked.Label);
     }
 
     [Fact]

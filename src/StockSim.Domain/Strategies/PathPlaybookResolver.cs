@@ -3,6 +3,15 @@ namespace StockSim.Domain.Strategies;
 /// <summary>路径剧本 → 有效风格与触发偏好。</summary>
 public static class PathPlaybookResolver
 {
+    /// <summary>LowOpenLowGo：指数反弹解锁新开正T的门槛%（原 0.6，过严导致整日空过）。</summary>
+    public const decimal LowGoIndexReboundUnlockPct = 0.3m;
+
+    /// <summary>LowOpenLowGo：自日低反弹达到该%且站上 VWAP → 个股反抽解锁。</summary>
+    public const decimal LowGoBounceFromLowUnlockPct = 1.0m;
+
+    /// <summary>未站上 VWAP 时，自日低反弹需达到该%才解锁（更严）。</summary>
+    public const decimal LowGoBounceFromLowUnlockPctNoVwap = 1.5m;
+
     public sealed class Playbook
     {
         public string Style { get; init; } = "mean_reversion";
@@ -72,46 +81,52 @@ public static class PathPlaybookResolver
         };
     }
 
-    /// <summary>结合创业板指涨跌对剧本做确认/削弱/禁止新开 T。</summary>
-    public static Playbook ApplyIndexFilter(Playbook playbook, IntradayPathRegime regime, decimal? indexChangePct)
+    /// <summary>
+    /// 结合创业板指涨跌 + 个股自日低反抽，对剧本做确认/削弱/禁止新开 T。
+    /// LowOpenLowGo：指数≥0.3% 或个股反抽达标 → 解锁小仓正T（仍非 momentum 反T）。
+    /// </summary>
+    public static Playbook ApplyIndexFilter(
+        Playbook playbook,
+        IntradayPathRegime regime,
+        decimal? indexChangePct,
+        decimal bounceFromDayLowPct = 0m,
+        bool aboveVwap = false)
     {
-        if (indexChangePct is null) return playbook;
-
-        var idx = indexChangePct.Value;
+        var idx = indexChangePct;
         var filter = PathFilterAction.None;
+        var unlockTag = "+Confirm";
 
         // 高开低走 + 指数转弱 → 确认正 T
-        if (regime == IntradayPathRegime.HighOpenLowGo && idx <= -0.3m)
+        if (regime == IntradayPathRegime.HighOpenLowGo && idx is <= -0.3m)
             filter = PathFilterAction.Confirm;
         // 想高抛但指数仍强
-        else if ((regime is IntradayPathRegime.HighOpenLowGo or IntradayPathRegime.HighOpenHighGo) && idx >= 0.8m)
+        else if ((regime is IntradayPathRegime.HighOpenLowGo or IntradayPathRegime.HighOpenHighGo)
+                 && idx is >= 0.8m)
             filter = PathFilterAction.Weaken;
         // 倒 T 但指数仍弱
-        else if (regime == IntradayPathRegime.LowOpenHighGo && idx <= -0.5m)
+        else if (regime == IntradayPathRegime.LowOpenHighGo && idx is <= -0.5m)
             filter = PathFilterAction.BlockNewT;
-        else if (regime == IntradayPathRegime.LowOpenLowGo && idx <= -0.8m)
-            filter = PathFilterAction.BlockNewT;
-        // LowOpenLowGo 但指数明显反弹 → 解锁新开，避免「弱势锁死后反弹整段空过」
-        else if (regime == IntradayPathRegime.LowOpenLowGo && idx >= 0.6m)
+        // LowOpenLowGo：指数轻反弹 → 解锁正T
+        else if (regime == IntradayPathRegime.LowOpenLowGo
+                 && idx is >= LowGoIndexReboundUnlockPct)
+        {
             filter = PathFilterAction.Confirm;
+            unlockTag = "+ReboundUnlock";
+        }
+        // LowOpenLowGo：个股自日低反抽（可不依赖指数，优先生效于「指数大跌继续禁开」）
+        else if (regime == IntradayPathRegime.LowOpenLowGo
+                 && playbook.BlockNewT
+                 && IsStockBounceUnlock(bounceFromDayLowPct, aboveVwap))
+        {
+            filter = PathFilterAction.Confirm;
+            unlockTag = "+BounceUnlock";
+        }
+        else if (regime == IntradayPathRegime.LowOpenLowGo && idx is <= -0.8m)
+            filter = PathFilterAction.BlockNewT;
 
         return filter switch
         {
-            PathFilterAction.Confirm => new Playbook
-            {
-                Style = playbook.Style,
-                AllowBreakAvoid = playbook.AllowBreakAvoid,
-                BreakAvoidSigma = playbook.BreakAvoidSigma,
-                PullbackSellPct = playbook.PullbackSellPct,
-                SellThresholdScale = playbook.SellThresholdScale,
-                BuyThresholdScale = playbook.BuyThresholdScale,
-                SizeScale = Math.Min(1.25m, playbook.SizeScale * 1.1m),
-                // 指数反弹确认时解除 LowOpenLowGo 默认 BlockNewT
-                BlockNewT = regime == IntradayPathRegime.LowOpenLowGo ? false : playbook.BlockNewT,
-                Label = playbook.Label + (regime == IntradayPathRegime.LowOpenLowGo
-                    ? "+ReboundUnlock"
-                    : "+Confirm")
-            },
+            PathFilterAction.Confirm => BuildConfirmPlaybook(playbook, regime, unlockTag),
             PathFilterAction.Weaken => new Playbook
             {
                 Style = playbook.Style,
@@ -137,6 +152,53 @@ public static class PathPlaybookResolver
                 Label = playbook.Label + "+BlockNewT"
             },
             _ => playbook
+        };
+    }
+
+    /// <summary>自日低反弹%：DayLow&gt;0 时 (Last−Low)/Low×100。</summary>
+    public static decimal BounceFromDayLowPct(decimal last, decimal dayLow)
+    {
+        if (dayLow <= 0 || last <= 0) return 0m;
+        return Math.Max(0m, Math.Round((last - dayLow) / dayLow * 100m, 3));
+    }
+
+    public static bool IsStockBounceUnlock(decimal bounceFromDayLowPct, bool aboveVwap)
+    {
+        if (bounceFromDayLowPct >= LowGoBounceFromLowUnlockPctNoVwap)
+            return true;
+        return aboveVwap && bounceFromDayLowPct >= LowGoBounceFromLowUnlockPct;
+    }
+
+    private static Playbook BuildConfirmPlaybook(Playbook playbook, IntradayPathRegime regime, string unlockTag)
+    {
+        // LowOpenLowGo 解锁：切 mean_reversion 做小仓正T，并解除 BlockNewT；禁止走 momentum 反T
+        if (regime == IntradayPathRegime.LowOpenLowGo)
+        {
+            return new Playbook
+            {
+                Style = "mean_reversion",
+                AllowBreakAvoid = true,
+                BreakAvoidSigma = playbook.BreakAvoidSigma > 0 ? playbook.BreakAvoidSigma : 1.5m,
+                PullbackSellPct = playbook.PullbackSellPct > 0 ? playbook.PullbackSellPct : 0.8m,
+                SellThresholdScale = 1.05m,
+                BuyThresholdScale = 1.1m,
+                SizeScale = 0.55m,
+                BlockNewT = false,
+                Label = playbook.Label + unlockTag
+            };
+        }
+
+        return new Playbook
+        {
+            Style = playbook.Style,
+            AllowBreakAvoid = playbook.AllowBreakAvoid,
+            BreakAvoidSigma = playbook.BreakAvoidSigma,
+            PullbackSellPct = playbook.PullbackSellPct,
+            SellThresholdScale = playbook.SellThresholdScale,
+            BuyThresholdScale = playbook.BuyThresholdScale,
+            SizeScale = Math.Min(1.25m, playbook.SizeScale * 1.1m),
+            BlockNewT = playbook.BlockNewT,
+            Label = playbook.Label + unlockTag
         };
     }
 }

@@ -84,4 +84,13 @@ public class IntradayPathClassifierTests
         Assert.Contains("Weaken", filtered.Label);
         Assert.True(filtered.SizeScale < pb.SizeScale);
     }
+
+    [Fact]
+    public void BounceFromDayLowPct_Computes_Relief()
+    {
+        Assert.Equal(2m, PathPlaybookResolver.BounceFromDayLowPct(102m, 100m));
+        Assert.True(PathPlaybookResolver.IsStockBounceUnlock(1.2m, aboveVwap: true));
+        Assert.False(PathPlaybookResolver.IsStockBounceUnlock(1.2m, aboveVwap: false));
+        Assert.True(PathPlaybookResolver.IsStockBounceUnlock(1.6m, aboveVwap: false));
+    }
 }

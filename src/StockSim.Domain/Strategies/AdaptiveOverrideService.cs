@@ -79,8 +79,13 @@ public sealed class AdaptiveOverrideService
             sellAdj *= 1.08m;
         }
 
-        if (string.Equals(style, "defensive", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(policy.Style, "defensive", StringComparison.OrdinalIgnoreCase))
+        // LowOpenLowGo 反抽/指数解锁后已切 mean_reversion：勿再叠 defensive 抬阈，否则正T仍打不开
+        var weakPathUnlocked = pathLabel is not null
+            && (pathLabel.Contains("ReboundUnlock", StringComparison.OrdinalIgnoreCase)
+                || pathLabel.Contains("BounceUnlock", StringComparison.OrdinalIgnoreCase));
+        if (!weakPathUnlocked
+            && (string.Equals(style, "defensive", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(policy.Style, "defensive", StringComparison.OrdinalIgnoreCase)))
         {
             buyAdj *= 1.15m;
             sellAdj *= 1.15m;
