@@ -147,8 +147,7 @@
                         已绑定启用策略：@(Model.HasActiveStrategy ? "是" : "否")　｜　开市连续竞价：@(Model.IsMarketOpen ? "是" : "否")
                     </div>
                     <div class="text-muted">规则：策略启用且绑定本池/本股，并且当前为开市连续竞价时段 → 运行中；否则未运行。</div>
-                    <div class="text-muted mt-1">入池首日按行情建底仓；下一交易日起才自动做T（高抛低吸）。</div>
-                    <div class="text-muted mt-1">入池首日按行情建底仓；下一交易日起才自动做T。Worker 需在线。</div>
+                    <div class="text-muted mt-1">做T：有可用资金则日低吸、有可卖仓则高抛；无有效底仓也可先买后卖。Worker 需在线。</div>
                 </div>
             </div>
         </div>

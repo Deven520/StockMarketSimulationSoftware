@@ -183,10 +183,9 @@ public class StrategyEngineService
                 // 日亏停机用 T 配对净利（毛利−费），与复盘 CyclePnl 口径一致，避免成本法假停机
                 runtime.DayRealizedPnL = await ApproxDayCycleNetAsync(account.Id, symbol, ct);
 
-                var heldQty = position?.Quantity ?? 0;
-                var baseQty = position?.BaseQuantity > 0 ? position.BaseQuantity : heldQty;
-                var needsBaseBuild = baseQty < 100;
-                var canDoT = !needsBaseBuild && IsAllowTDay(poolItem, now);
+                // 做T：「有钱低吸、有仓高抛」，无持仓也可先买；不再强制建底仓
+                var needsBaseBuild = false;
+                var canDoT = IsAllowTDay(poolItem, now);
 
                 var ctx = new EvaluateContext
                 {
@@ -284,14 +283,14 @@ public class StrategyEngineService
                     filled++;
                     UpdateRuntimeAfterFill(runtime, signal, result.Trade);
 
-                    // 建底仓成交：记 BaseQuantity；做T买回时 BaseQuantity 已≥100，不会误覆盖
-                    if (signal.Action == SignalAction.Buy)
+                    // 仅显式建底仓才抬 BaseQuantity；倒T/低吸加仓不写入底仓，否则高抛会被「保留底仓」卡死
+                    if (signal.Action == SignalAction.Buy && signal.IsBaseBuild)
                     {
                         var posAfter = account.Positions.FirstOrDefault(p =>
                             string.Equals(p.Symbol, symbol, StringComparison.OrdinalIgnoreCase));
-                        if (posAfter is not null && posAfter.BaseQuantity < 100 && posAfter.Quantity >= 100)
+                        if (posAfter is not null && posAfter.Quantity >= 100)
                         {
-                            posAfter.BaseQuantity = posAfter.Quantity;
+                            posAfter.BaseQuantity = Math.Max(posAfter.BaseQuantity, posAfter.Quantity);
                             posAfter.SellableQuantity = Math.Max(posAfter.SellableQuantity, posAfter.Quantity);
                         }
                     }

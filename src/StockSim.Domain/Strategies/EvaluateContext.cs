@@ -19,13 +19,13 @@ public sealed class EvaluateContext
     public Guid? StockPoolId { get; init; }
     public int TradesToday { get; init; }
 
-    /// <summary>该股可用资金（建底仓预算）。</summary>
+    /// <summary>该股可用资金（低吸开仓 / 买回预算）。</summary>
     public decimal AvailableCash { get; init; }
 
     /// <summary>是否已到允许做 T 的日期（含当日）。默认 true 兼容旧调用。</summary>
     public bool CanDoT { get; init; } = true;
 
-    /// <summary>是否仍需建底仓（持仓不足 100）。</summary>
+    /// <summary>兼容旧字段；引擎已固定为 false（做T不再强制建底仓）。</summary>
     public bool NeedsBaseBuild { get; init; }
 
     /// <summary>相对今日高点的回撤 %（冲高回落卖用）。</summary>

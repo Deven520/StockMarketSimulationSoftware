@@ -240,18 +240,20 @@ public class TBoughtLowKeepBaseAndPathGateTests
     }
 
     [Fact]
-    public void MinBase_Blocks_New_T_When_Only_One_Lot()
+    public void NoEffectiveBase_Cash_Buy_Opens_BoughtLow()
     {
         var policy = StrategyParameters.Default();
         policy.Factors.UseVolumeConfirm = false;
+        policy.Risk.MinRoundTripEdgeBps = 0;
         var runtime = new SymbolRuntimeState
         {
             Symbol = "002371",
             TradeDate = DateTime.Today,
             State = TState.Idle,
-            PathRegime = IntradayPathRegime.LowOpenHighGo,
+            PathRegime = IntradayPathRegime.HighOpenLowGo,
             PathPhase = PathPhase.Locked
         };
+        // 底仓不足 200 = 无有效底仓；有现金应低吸开仓
         var pos = new Position
         {
             Symbol = "002371",
@@ -261,8 +263,14 @@ public class TBoughtLowKeepBaseAndPathGateTests
             AvgCost = 580m
         };
         var now = DateTime.Today.AddHours(10);
-        var quote = Q("002371", 590m);
-        var eff = policy.ToEffective(new RuntimeOverrides { PathLabel = "LowOpenHighGo" });
+        var quote = Q("002371", 575m);
+        var eff = policy.ToEffective(new RuntimeOverrides
+        {
+            PathLabel = "HighOpenLowGo",
+            StyleHint = "mean_reversion",
+            BuyDeviationPct = -0.5m,
+            SellDeviationPct = 0.8m
+        });
         var ctx = new EvaluateContext
         {
             Policy = policy,
@@ -271,17 +279,82 @@ public class TBoughtLowKeepBaseAndPathGateTests
             Position = pos,
             Runtime = runtime,
             AnchorPrice = 580m,
-            DeviationPct = 1.7m,
+            DeviationPct = (575m - 580m) / 580m * 100m,
             VolumeRatio = 1.2m,
             Now = now,
             StrategyDefinitionId = Guid.NewGuid(),
             CanDoT = true,
-            AvailableCash = 50_000m,
+            AvailableCash = 150_000m,
             ReferencePrice = 580m
         };
 
         var sig = new IntradayTStrategyEvaluator().Evaluate(ctx);
-        Assert.Equal(SignalAction.None, sig.Action);
-        Assert.Contains("底仓不足", sig.Reason);
+        Assert.Equal(SignalAction.Buy, sig.Action);
+        Assert.True(sig.Quantity >= 100);
+        Assert.Contains("低吸开仓", sig.Reason);
+        Assert.Equal(TState.BoughtLow, runtime.State);
+    }
+
+    [Fact]
+    public void NoEffectiveBase_Sell_Need_Not_Keep_Base()
+    {
+        var policy = StrategyParameters.Default();
+        policy.Factors.UseVolumeConfirm = false;
+        policy.Risk.MinRoundTripEdgeBps = 0;
+        var runtime = new SymbolRuntimeState
+        {
+            Symbol = "002371",
+            TradeDate = DateTime.Today,
+            State = TState.BoughtLow,
+            LastBuyPrice = 570m,
+            PathRegime = IntradayPathRegime.HighOpenLowGo,
+            PathPhase = PathPhase.Locked
+        };
+        var pos = new Position
+        {
+            Symbol = "002371",
+            BaseQuantity = 100,
+            Quantity = 100,
+            SellableQuantity = 100,
+            AvgCost = 570m
+        };
+        var now = DateTime.Today.AddHours(13);
+        var quote = Q("002371", 585m);
+        var eff = policy.ToEffective(new RuntimeOverrides
+        {
+            PathLabel = "HighOpenLowGo",
+            SellDeviationPct = 0.5m
+        });
+        var ctx = new EvaluateContext
+        {
+            Policy = policy,
+            Effective = eff,
+            Quote = quote,
+            Position = pos,
+            Runtime = runtime,
+            AnchorPrice = 575m,
+            DeviationPct = (585m - 575m) / 575m * 100m,
+            VolumeRatio = 1.2m,
+            Now = now,
+            StrategyDefinitionId = Guid.NewGuid(),
+            CanDoT = true,
+            AvailableCash = 80_000m,
+            ReferencePrice = 575m
+        };
+
+        var sig = new IntradayTStrategyEvaluator().Evaluate(ctx);
+        Assert.Equal(SignalAction.Sell, sig.Action);
+        Assert.Equal(100, sig.Quantity);
+        Assert.False(sig.CountsTowardOpenT);
+        Assert.Contains("倒T平仓", sig.Reason);
+    }
+
+    [Fact]
+    public void Normalize_Clamps_MinRoundTripEdge_To_HardCap()
+    {
+        var policy = StrategyParameters.Default();
+        policy.Risk.MinRoundTripEdgeBps = 50m;
+        var eff = policy.ToEffective();
+        Assert.True(eff.MinRoundTripEdgeBps <= 18m);
     }
 }

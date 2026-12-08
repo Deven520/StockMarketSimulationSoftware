@@ -186,6 +186,9 @@ public sealed class StrategyParameters
         Triggers.BuyDeviationPct.EnsureOrdered(preferNegative: true);
         Triggers.SellDeviationPct.EnsureOrdered(preferNegative: false);
         Sizing.PositionPctPerTrade.EnsureOrdered(preferNegative: false);
+        // 夜更常把 edge 抬到 40～50 导致整日零成交；硬顶与评估器 MaxHardEdgeBps 对齐
+        if (Risk.MinRoundTripEdgeBps > 18m)
+            Risk.MinRoundTripEdgeBps = 18m;
     }
 
     private static JsonSerializerOptions JsonOptions() => new()

@@ -1198,13 +1198,16 @@ public class PerStockStrategyService
                            && p.ValueKind == JsonValueKind.True;
             if (!tighten && !penalize) return;
 
-            var floor = penalize ? 20m : 18m;
+            // 与评估器硬顶 18bps 对齐，避免复盘hints把 edge 抬到不可达
+            var floor = penalize ? 16m : 14m;
             if (policy.Risk.MinRoundTripEdgeBps < floor)
             {
                 policy.Risk.MinRoundTripEdgeBps = floor;
                 policy.AiNotes = (policy.AiNotes ?? string.Empty)
                     + $" | 复盘hints抬高minRoundTripEdgeBps→{floor:0}";
             }
+            if (policy.Risk.MinRoundTripEdgeBps > 18m)
+                policy.Risk.MinRoundTripEdgeBps = 18m;
         }
         catch (Exception ex)
         {

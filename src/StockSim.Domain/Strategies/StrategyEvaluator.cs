@@ -19,10 +19,15 @@ public interface IStrategyEvaluator
 }
 
 /// <summary>
-/// 自适应日内做T：路径剧本 + 先高抛后低吸状态机 + VWAP/锚点偏离 + 量能确认。
+/// 自适应日内做T：路径剧本 + 低吸高抛状态机（无底仓可用现金先买）+ VWAP/锚点偏离 + 量能确认。
 /// </summary>
 public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
 {
+    /// <summary>有效底仓下限；低于此视为「无底仓日」，倒T可不留底、允许现金开仓。</summary>
+    private const int MinEffectiveBaseQty = 200;
+
+    /// <summary>夜更不得把 edge 抬到永久不可达；超过则退化为仅要求覆盖约 2×费。</summary>
+    private const decimal MaxHardEdgeBps = 18m;
     public TradeSignal Evaluate(
         StrategyParameters parameters,
         QuoteTick quote,
@@ -138,16 +143,14 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 return None(quote.Symbol, id, poolId, $"{pathTag}avoid 时段观望");
         }
 
-        var baseQty = position?.BaseQuantity > 0
+        var rawBaseQty = position?.BaseQuantity > 0
             ? position.BaseQuantity
-            : position?.Quantity ?? 0;
-        // 底仓过小易一轮卖穿；关 OpenT / SoldHigh 仍允许
-        if (baseQty < MinBaseQtyForNewT && runtime.State != TState.SoldHigh && !hasOpenTLeg
-            && runtime.State != TState.BoughtLow)
-            return None(quote.Symbol, id, poolId, $"{pathTag}底仓不足{MinBaseQtyForNewT}股，暂不做T");
-
-        var tradeQty = AlignLot((int)Math.Floor(Math.Max(baseQty, 100) * eff.PositionPctPerTrade));
-        if (tradeQty < 100) tradeQty = 100;
+            : 0;
+        var heldQty = position?.Quantity ?? 0;
+        // 不足 MinEffectiveBaseQty 视为无底仓日：靠现金低吸、靠可卖高抛
+        var hasEffectiveBase = rawBaseQty >= MinEffectiveBaseQty;
+        var sizingBase = hasEffectiveBase ? rawBaseQty : Math.Max(heldQty, 0);
+        var tradeQty = ResolveTradeQty(sizingBase, quote, ctx.AvailableCash, eff);
 
         var volOk = !eff.UseVolumeConfirm || ctx.VolumeRatio >= eff.MinVolumeRatio;
         var slipBps = ctx.Policy.Risk.MaxSlippageBps > 0 ? ctx.Policy.Risk.MaxSlippageBps : 20m;
@@ -260,7 +263,8 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 var sell = TrySellHigh(
                     quote, position, qty, eff, id, poolId,
                     $"{pathTag}倒T平仓 {why}{softNote}",
-                    countsTowardOpenT: false);
+                    countsTowardOpenT: false,
+                    hasEffectiveBase: hasEffectiveBase);
                 if (sell.Action == SignalAction.Sell)
                 {
                     runtime.State = TState.Idle;
@@ -269,14 +273,15 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 }
 
                 // 透出护底仓等明确拒绝，避免吞成「等待高抛」
-                if (sell.Reason.Contains("保留底仓", StringComparison.Ordinal))
+                if (sell.Reason.Contains("保留底仓", StringComparison.Ordinal)
+                    || sell.Reason.Contains("可卖数量不足", StringComparison.Ordinal))
                     return sell;
             }
 
             return None(quote.Symbol, id, poolId, $"{pathTag}BoughtLow 等待高抛");
         }
 
-        // Idle：先高抛 / 冲高回撤 / 补回 / 动量低吸
+        // Idle：优先低吸（现金开倒T）→ 高抛/回撤 → 补缺口
         if (runtime.State == TState.Idle)
         {
             // 日亏已超阈：禁止新开第一腿，避免「先卖再停机」残腿
@@ -304,7 +309,45 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 && deviation >= Math.Min(0.2m, eff.SellDeviationPct * 0.5m)
                 && volOk;
 
-            // HighGo/动量：纯偏离高抛须近预测高或软抛区，优先回撤卖，减少早盘卖飞
+            // 1) 日低吸：有可用资金即可开倒T（不要求已有底仓 / 不限 momentum）
+            if (deviation <= eff.BuyDeviationPct && volOk
+                && !eff.BlockNewT
+                && !runtime.ForceFlatExcessReduced)
+            {
+                if (!pathReady)
+                    return None(quote.Symbol, id, poolId, $"{pathTag}路径未确认，跳过低吸开仓");
+
+                if (!HasMinRoundTripEdge(quote.LastPrice, tradeQty, eff))
+                    return None(quote.Symbol, id, poolId, $"{pathTag}费后净价差不足，跳过低吸开仓");
+
+                var (ok, qty, softNote) = ApplySoftBand(
+                    ctx, tradeQty, forSell: false, blockOnPreferShrink: true);
+                if (!ok)
+                    return None(quote.Symbol, id, poolId, $"{pathTag}{softNote}");
+
+                // 无有效底仓日少预留建仓保证金，尽量用可用资金低吸
+                qty = CapBuyQtyByCashReserve(
+                    qty, quote, ctx.AvailableCash, eff,
+                    reserveOverride: hasEffectiveBase ? null : 0m);
+                if (qty < 100)
+                    return None(quote.Symbol, id, poolId, $"{pathTag}低吸开仓：可用资金不足1手");
+
+                var buy = new TradeSignal
+                {
+                    Symbol = quote.Symbol,
+                    Action = SignalAction.Buy,
+                    Quantity = qty,
+                    Price = QuotePriceGuard.SafeAsk(quote),
+                    Reason = $"{pathTag}低吸开仓 偏离 {deviation:F2}%≤{eff.BuyDeviationPct:F2}%{softNote}",
+                    StrategyDefinitionId = id,
+                    StockPoolId = poolId
+                };
+                runtime.State = TState.BoughtLow;
+                runtime.LastBuyPrice = buy.Price;
+                return buy;
+            }
+
+            // 2) 高抛 / 冲高回撤（有可卖仓；无有效底仓可不留底）
             var sellDevHit = volOk && deviation >= (isHighGo
                 ? eff.SellDeviationPct * 1.2m
                 : eff.SellDeviationPct);
@@ -321,7 +364,6 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 if (!HasMinRoundTripEdge(quote.LastPrice, tradeQty, eff))
                     return None(quote.Symbol, id, poolId, $"{pathTag}费后净价差不足，跳过新开卖腿");
 
-                // 新开正T卖腿：PreferShrink 直接跳过，避免缩仓残腿过夜
                 var (ok, qty, softNote) = ApplySoftBand(
                     ctx, tradeQty, forSell: true, blockOnPreferShrink: true);
                 if (!ok)
@@ -330,7 +372,10 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 var why = pullbackHit && deviation < eff.SellDeviationPct
                     ? $"冲高回撤卖 pb={ctx.PullbackFromHighPct:F2}%≥{eff.PullbackSellPct:F2}%"
                     : $"高抛 偏离 {deviation:F2}%≥{eff.SellDeviationPct:F2}%";
-                var sell = TrySellHigh(quote, position, qty, eff, id, poolId, $"{pathTag}{why}{softNote}");
+                var sell = TrySellHigh(
+                    quote, position, qty, eff, id, poolId, $"{pathTag}{why}{softNote}",
+                    countsTowardOpenT: true,
+                    hasEffectiveBase: hasEffectiveBase);
                 if (sell.Action == SignalAction.Sell)
                 {
                     runtime.State = TState.SoldHigh;
@@ -339,7 +384,7 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 }
             }
 
-            // 仅补 SoldHigh/OpenT 缺口；无缺口时不做「裸补底仓」烧手续费（含 BlockNewT）
+            // 3) 仅补 SoldHigh 持仓缺口（相对 Base）
             if (deviation <= eff.BuyDeviationPct && volOk && HasSoldHighDeficit(position))
             {
                 var (ok, qty, softNote) = ApplySoftBand(ctx, tradeQty, forSell: false);
@@ -347,53 +392,14 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                     return None(quote.Symbol, id, poolId, $"{pathTag}{softNote}");
 
                 qty = CapBuyToOpenT(qty, runtime);
-                var tag = eff.BlockNewT || runtime.ForceFlatExcessReduced
-                    ? "BlockNewT下仅补SoldHigh缺口"
-                    : "补回底仓";
                 var buy = TryBuyBack(quote, position, qty, eff, id, poolId,
-                    $"{pathTag}{tag} 偏离 {deviation:F2}%{softNote}");
+                    $"{pathTag}补回缺口 偏离 {deviation:F2}%{softNote}");
                 if (buy.Action == SignalAction.Buy)
                 {
                     runtime.State = TState.Idle;
                     runtime.LastBuyPrice = buy.Price;
                     return buy;
                 }
-            }
-
-            if (isMomentum
-                && deviation <= eff.BuyDeviationPct && volOk
-                && (position?.Quantity ?? 0) >= 100
-                && !eff.BlockNewT
-                && !runtime.ForceFlatExcessReduced)
-            {
-                if (!pathReady)
-                    return None(quote.Symbol, id, poolId, $"{pathTag}路径未确认，跳过动量低吸");
-
-                if (!HasMinRoundTripEdge(quote.LastPrice, tradeQty, eff))
-                    return None(quote.Symbol, id, poolId, $"{pathTag}费后净价差不足，跳过动量低吸");
-
-                var (ok, qty, softNote) = ApplySoftBand(
-                    ctx, tradeQty, forSell: false, blockOnPreferShrink: true);
-                if (!ok)
-                    return None(quote.Symbol, id, poolId, $"{pathTag}{softNote}");
-
-                qty = CapBuyQtyByCashReserve(qty, quote, ctx.AvailableCash, eff);
-                if (qty < 100)
-                    return None(quote.Symbol, id, poolId, $"{pathTag}动量低吸：预留现金后不足1手");
-
-                var buy = new TradeSignal
-                {
-                    Symbol = quote.Symbol,
-                    Action = SignalAction.Buy,
-                    Quantity = qty,
-                    Price = QuotePriceGuard.SafeAsk(quote),
-                    Reason = $"{pathTag}动量低吸 偏离 {deviation:F2}%{softNote}",
-                    StrategyDefinitionId = id,
-                    StockPoolId = poolId
-                };
-                runtime.State = TState.BoughtLow;
-                runtime.LastBuyPrice = buy.Price;
-                return buy;
             }
 
             return None(quote.Symbol, id, poolId,
@@ -703,8 +709,8 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
     }
 
     /// <summary>
-    /// 开腿前经济性：毛捕获（偏离带×0.35）须 ≥ 约 2×双边费，且净 bps ≥ MinRoundTripEdgeBps。
-    /// 专治「+25 价差被 40 手续费吃掉」类空转。
+    /// 开腿前经济性：毛捕获（偏离带×0.35）须 ≥ 约 2×双边费。
+    /// minRoundTripEdgeBps 仅在可达且不超过 MaxHardEdgeBps 时硬约束，避免夜更把 edge 抬到整日锁死。
     /// </summary>
     private static bool HasMinRoundTripEdge(decimal price, int qty, EffectiveStrategyParams eff)
     {
@@ -718,9 +724,38 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
         var feeBps = notional < 20_000m ? 18m : 11m;
         if (expectedCaptureBps < feeBps * 2m)
             return false;
+
         var netBps = expectedCaptureBps - feeBps;
-        var minNet = Math.Max(0m, eff.MinRoundTripEdgeBps);
-        return netBps >= minNet;
+        var configured = Math.Max(0m, eff.MinRoundTripEdgeBps);
+        if (configured <= 0m) return true;
+        // 配置 edge 高于当前带宽可达净额或超过硬顶：只保留 2×费门槛
+        if (configured > netBps || configured > MaxHardEdgeBps)
+            return true;
+        return netBps >= configured;
+    }
+
+    /// <summary>按底仓或可用现金估算本笔手数（至少尝试 1 手）。</summary>
+    private static int ResolveTradeQty(
+        int sizingBase,
+        QuoteTick quote,
+        decimal availableCash,
+        EffectiveStrategyParams eff)
+    {
+        var byBase = AlignLot((int)Math.Floor(Math.Max(sizingBase, 0) * eff.PositionPctPerTrade));
+        var price = QuotePriceGuard.SafeAsk(quote);
+        var byCash = 0;
+        if (price > 0 && availableCash > 0)
+        {
+            // 无/小底仓时用仓位比例吃现金；仍不够 1 手则能买则买 1 手
+            var pct = Math.Clamp(eff.PositionPctPerTrade, 0.05m, Math.Max(0.05m, eff.MaxIntradayExposurePct));
+            byCash = AlignLot((int)Math.Floor(availableCash * pct / price));
+            if (byCash < 100 && availableCash >= price * 100m)
+                byCash = 100;
+        }
+
+        var qty = Math.Max(byBase, byCash);
+        if (qty < 100) qty = 100;
+        return qty;
     }
 
     private static TradeSignal TrySellHigh(
@@ -731,7 +766,8 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
         Guid id,
         Guid? poolId,
         string reason,
-        bool countsTowardOpenT = true)
+        bool countsTowardOpenT = true,
+        bool hasEffectiveBase = true)
     {
         var available = position?.Quantity ?? 0;
         if (position is not null && position.SellableQuantity > 0)
@@ -741,11 +777,21 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
         if (qty < 100)
             return None(quote.Symbol, id, poolId, "可卖数量不足1手");
 
-        // 正T：至少留 KeepBaseLot（可暂低于 BaseQuantity）。
-        // 倒T平仓：不得卖穿 BaseQuantity，避免把底仓当 OpenT 卖掉。
-        var keep = Math.Max(100, eff.KeepBaseLot);
-        if (!countsTowardOpenT && position?.BaseQuantity > 0)
-            keep = Math.Max(keep, position.BaseQuantity);
+        // 有有效底仓：正T留 KeepBaseLot；倒T不卖穿 BaseQuantity。
+        // 无有效底仓日：可不留底，允许把可卖仓高抛掉（低吸开的仓也能平）。
+        int keep;
+        if (!hasEffectiveBase)
+        {
+            keep = 0;
+        }
+        else if (!countsTowardOpenT && position?.BaseQuantity > 0)
+        {
+            keep = position.BaseQuantity;
+        }
+        else
+        {
+            keep = Math.Max(100, eff.KeepBaseLot);
+        }
 
         if (available <= keep)
             return None(quote.Symbol, id, poolId, "保留底仓后无可卖");
@@ -767,9 +813,6 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
             CountsTowardOpenT = countsTowardOpenT
         };
     }
-
-    /// <summary>新开 T 要求至少 2 手底仓，避免一轮卖空。</summary>
-    private const int MinBaseQtyForNewT = 200;
 
     /// <summary>ForceFlat 超配减仓：可减到 BaseQuantity，不计入 OpenT。</summary>
     private static TradeSignal TrySellExcess(
@@ -803,14 +846,18 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
         };
     }
 
-    /// <summary>买入预留 MinCashReserve，避免第一腿买回后无现金做第二腿。AvailableCash≤0 时不钳制（兼容未注入现金的调用）。</summary>
+    /// <summary>买入预留 MinCashReserve（可覆盖）。AvailableCash≤0 时不钳制。</summary>
     private static int CapBuyQtyByCashReserve(
-        int qty, QuoteTick quote, decimal availableCash, EffectiveStrategyParams eff)
+        int qty,
+        QuoteTick quote,
+        decimal availableCash,
+        EffectiveStrategyParams eff,
+        decimal? reserveOverride = null)
     {
         if (qty < 100 || availableCash <= 0) return qty;
         var price = QuotePriceGuard.SafeAsk(quote);
         if (price <= 0) return qty;
-        var reserve = Math.Max(0, eff.BaseBuildMinCashReserve);
+        var reserve = Math.Max(0, reserveOverride ?? eff.BaseBuildMinCashReserve);
         var budget = Math.Max(0, availableCash - reserve);
         if (budget < price * 100) return 0;
         var maxByCash = AlignLot((int)Math.Floor(budget / price));
