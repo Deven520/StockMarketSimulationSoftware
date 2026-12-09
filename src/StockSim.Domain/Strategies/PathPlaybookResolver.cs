@@ -21,6 +21,7 @@ public static class PathPlaybookResolver
         public decimal SellThresholdScale { get; init; } = 1m;
         public decimal BuyThresholdScale { get; init; } = 1m;
         public decimal SizeScale { get; init; } = 1m;
+        /// <summary>禁止新开正T卖腿；评估器仍允许现金倒T低吸（A/B）。</summary>
         public bool BlockNewT { get; init; }
         public string Label { get; init; } = "Unknown";
     }
@@ -82,8 +83,8 @@ public static class PathPlaybookResolver
     }
 
     /// <summary>
-    /// 结合创业板指涨跌 + 个股自日低反抽，对剧本做确认/削弱/禁止新开 T。
-    /// LowOpenLowGo：指数≥0.3% 或个股反抽达标 → 解锁小仓正T（仍非 momentum 反T）。
+    /// 结合创业板指涨跌 + 个股自日低反抽，对剧本做确认/削弱/禁止新开正T卖腿。
+    /// BlockNewT 不禁止现金倒T低吸。LowOpenLowGo：指数≥0.3% 或个股反抽 → 解锁小仓正T。
     /// </summary>
     public static Playbook ApplyIndexFilter(
         Playbook playbook,

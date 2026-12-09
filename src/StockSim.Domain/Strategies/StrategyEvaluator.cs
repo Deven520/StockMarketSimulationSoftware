@@ -195,7 +195,9 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                         : $"{pathTag}风控冻结中");
         }
 
-        if ((eff.BlockNewT || runtime.ForceFlatExcessReduced || riskHaltHit)
+        // ForceFlat 减超配后 / 日亏停机：Idle 仍禁止一切新开（含倒T）。
+        // 路径 BlockNewT：只禁正T新卖，不在此拦截（见 Idle 分支：仍可现金低吸倒T）。
+        if ((runtime.ForceFlatExcessReduced || riskHaltHit)
             && runtime.State == TState.Idle
             && runtime.OpenTQty <= 0
             && !HasSoldHighDeficit(position))
@@ -203,9 +205,7 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
             return None(quote.Symbol, id, poolId,
                 runtime.ForceFlatExcessReduced
                     ? $"{pathTag}ForceFlat后禁止新开T"
-                    : riskHaltHit
-                        ? $"{pathTag}日亏停机后禁止新开T"
-                        : $"{pathTag}BlockNewT 观望");
+                    : $"{pathTag}日亏停机后禁止新开T");
         }
 
         // SoldHigh → 低吸买回（不追高；强势日不因近预测高放弃）
@@ -309,9 +309,8 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 && deviation >= Math.Min(0.2m, eff.SellDeviationPct * 0.5m)
                 && volOk;
 
-            // 1) 日低吸：有可用资金即可开倒T（不要求已有底仓 / 不限 momentum）
+            // 1) 日低吸开倒T：路径 BlockNewT 仍允许（A/B：弱势日禁正T卖、不禁现金低吸）
             if (deviation <= eff.BuyDeviationPct && volOk
-                && !eff.BlockNewT
                 && !runtime.ForceFlatExcessReduced)
             {
                 if (!pathReady)
@@ -332,13 +331,14 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 if (qty < 100)
                     return None(quote.Symbol, id, poolId, $"{pathTag}低吸开仓：可用资金不足1手");
 
+                var blockTag = eff.BlockNewT ? "（BlockNewT下倒T）" : "";
                 var buy = new TradeSignal
                 {
                     Symbol = quote.Symbol,
                     Action = SignalAction.Buy,
                     Quantity = qty,
                     Price = QuotePriceGuard.SafeAsk(quote),
-                    Reason = $"{pathTag}低吸开仓 偏离 {deviation:F2}%≤{eff.BuyDeviationPct:F2}%{softNote}",
+                    Reason = $"{pathTag}低吸开仓{blockTag} 偏离 {deviation:F2}%≤{eff.BuyDeviationPct:F2}%{softNote}",
                     StrategyDefinitionId = id,
                     StockPoolId = poolId
                 };
@@ -347,7 +347,7 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
                 return buy;
             }
 
-            // 2) 高抛 / 冲高回撤（有可卖仓；无有效底仓可不留底）
+            // 2) 高抛 / 冲高回撤（正T新卖）；路径 BlockNewT 禁止卖飞底仓
             var sellDevHit = volOk && deviation >= (isHighGo
                 ? eff.SellDeviationPct * 1.2m
                 : eff.SellDeviationPct);
@@ -358,6 +358,9 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
 
             if ((sellDevHit && momentumNearHigh) || pullbackHit)
             {
+                if (eff.BlockNewT)
+                    return None(quote.Symbol, id, poolId, $"{pathTag}BlockNewT 禁止新开正T卖腿");
+
                 if (!pathReady)
                     return None(quote.Symbol, id, poolId, $"{pathTag}路径未确认，跳过新开卖腿");
 

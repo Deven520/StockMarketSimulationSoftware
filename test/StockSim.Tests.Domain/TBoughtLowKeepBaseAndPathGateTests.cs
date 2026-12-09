@@ -357,4 +357,115 @@ public class TBoughtLowKeepBaseAndPathGateTests
         var eff = policy.ToEffective();
         Assert.True(eff.MinRoundTripEdgeBps <= 18m);
     }
+
+    [Fact]
+    public void BlockNewT_Still_Allows_Cash_DaoT_Buy()
+    {
+        var policy = StrategyParameters.Default();
+        policy.Factors.UseVolumeConfirm = false;
+        policy.Risk.MinRoundTripEdgeBps = 0;
+        var runtime = new SymbolRuntimeState
+        {
+            Symbol = "002611",
+            TradeDate = DateTime.Today,
+            State = TState.Idle,
+            PathRegime = IntradayPathRegime.LowOpenLowGo,
+            PathPhase = PathPhase.Locked
+        };
+        var pos = new Position
+        {
+            Symbol = "002611",
+            BaseQuantity = 2000,
+            Quantity = 2000,
+            SellableQuantity = 2000,
+            AvgCost = 12m
+        };
+        var now = DateTime.Today.AddHours(10);
+        var quote = Q("002611", 11.7m);
+        var eff = policy.ToEffective(new RuntimeOverrides
+        {
+            PathLabel = "LowOpenLowGo",
+            StyleHint = "mean_reversion",
+            BlockNewT = true,
+            BuyDeviationPct = -0.5m,
+            SellDeviationPct = 0.8m
+        });
+        Assert.True(eff.BlockNewT);
+        var ctx = new EvaluateContext
+        {
+            Policy = policy,
+            Effective = eff,
+            Quote = quote,
+            Position = pos,
+            Runtime = runtime,
+            AnchorPrice = 12m,
+            DeviationPct = (11.7m - 12m) / 12m * 100m,
+            VolumeRatio = 1.2m,
+            Now = now,
+            StrategyDefinitionId = Guid.NewGuid(),
+            CanDoT = true,
+            AvailableCash = 50_000m,
+            ReferencePrice = 12m
+        };
+
+        var sig = new IntradayTStrategyEvaluator().Evaluate(ctx);
+        Assert.Equal(SignalAction.Buy, sig.Action);
+        Assert.Contains("BlockNewT下倒T", sig.Reason);
+        Assert.Equal(TState.BoughtLow, runtime.State);
+    }
+
+    [Fact]
+    public void BlockNewT_Blocks_New_ZhengT_Sell()
+    {
+        var policy = StrategyParameters.Default();
+        policy.Factors.UseVolumeConfirm = false;
+        policy.Risk.MinRoundTripEdgeBps = 0;
+        var runtime = new SymbolRuntimeState
+        {
+            Symbol = "002611",
+            TradeDate = DateTime.Today,
+            State = TState.Idle,
+            PathRegime = IntradayPathRegime.LowOpenLowGo,
+            PathPhase = PathPhase.Locked
+        };
+        var pos = new Position
+        {
+            Symbol = "002611",
+            BaseQuantity = 2000,
+            Quantity = 2000,
+            SellableQuantity = 2000,
+            AvgCost = 12m
+        };
+        var now = DateTime.Today.AddHours(10);
+        var quote = Q("002611", 12.4m);
+        var eff = policy.ToEffective(new RuntimeOverrides
+        {
+            PathLabel = "LowOpenLowGo",
+            StyleHint = "mean_reversion",
+            BlockNewT = true,
+            BuyDeviationPct = -0.5m,
+            SellDeviationPct = 0.8m
+        });
+        var ctx = new EvaluateContext
+        {
+            Policy = policy,
+            Effective = eff,
+            Quote = quote,
+            Position = pos,
+            Runtime = runtime,
+            AnchorPrice = 12m,
+            DeviationPct = (12.4m - 12m) / 12m * 100m,
+            VolumeRatio = 1.2m,
+            Now = now,
+            StrategyDefinitionId = Guid.NewGuid(),
+            CanDoT = true,
+            AvailableCash = 50_000m,
+            ReferencePrice = 12m
+        };
+
+        var sig = new IntradayTStrategyEvaluator().Evaluate(ctx);
+        Assert.Equal(SignalAction.None, sig.Action);
+        Assert.Contains("BlockNewT 禁止新开正T卖腿", sig.Reason);
+        Assert.Equal(TState.Idle, runtime.State);
+    }
 }
