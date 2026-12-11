@@ -95,6 +95,28 @@ public sealed class LightStockQuote
     public bool IsSimulated { get; init; }
 }
 
+/// <summary>全 A 截面扫描行（成交额榜等，不含日K）。</summary>
+public sealed class MarketScanRow
+{
+    public required string Symbol { get; init; }
+    public required string Name { get; init; }
+    public decimal Last { get; init; }
+    public decimal ChangePercent { get; init; }
+    /// <summary>成交额（元）。</summary>
+    public decimal Amount { get; init; }
+    public decimal TurnoverRate { get; init; }
+    public DateTime AsOf { get; init; }
+}
+
+/// <summary>市场截面扫描（全 A 成交额榜等）。</summary>
+public interface IMarketScreenerProvider
+{
+    /// <summary>按成交额降序拉取沪深京 A 股截面，最多 maxRows 行。</summary>
+    Task<IReadOnlyList<MarketScanRow>> ScanAShareByAmountAsync(
+        int maxRows = 400,
+        CancellationToken ct = default);
+}
+
 /// <summary>个股详情行情接口（可替换为真实行情源）。</summary>
 public interface IStockDetailProvider
 {

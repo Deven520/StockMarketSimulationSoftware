@@ -405,120 +405,13 @@ public class InvestmentGoalAppService
 
         try
         {
-            var output = await _ai.RunStockPickAsync(prompt, job.InputPayload, ct);
-            // 选股阶段先落库候选，再预检；入库勾选时 strict。
-            var count = ApplyStockPickOutput(job, output, _db);
-            await _db.SaveChangesAsync(ct);
-
-            if (count == 0)
-            {
-                _logger.LogWarning("Stock pick returned 0 items for goal {GoalId}, retrying", goal.Id);
-                var retryPrompt = BuildForcedStockPickPrompt(goal, prompt);
-                job.Prompt = retryPrompt;
-                job.InputPayload = JsonSerializer.Serialize(new
-                {
-                    goalId = goal.Id,
-                    expectedReturnPct = goal.ExpectedReturnPct,
-                    horizonDays = goal.HorizonDays,
-                    themePreference = goal.ThemePreference,
-                    generatedPrompt = retryPrompt,
-                    retry = true
-                });
-                output = await _ai.RunStockPickAsync(retryPrompt, job.InputPayload, ct);
-                var old = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
-                _db.AiSuggestions.RemoveRange(old);
-                count = ApplyStockPickOutput(job, output, _db);
-                await _db.SaveChangesAsync(ct);
-            }
-
-            queueItem.OutputPayload = output;
-
-            if (count == 0)
-            {
-                job.Status = AiJobStatus.Failed;
-                job.ErrorMessage =
-                    "选股未返回任何候选股票（items 为空）。请重试或检查 Cursor Agent 输出。";
-                job.CompletedAt = DateTime.UtcNow;
-                goal.Status = InvestmentGoalStatus.Draft;
-                await _db.SaveChangesAsync(ct);
-                throw new InvalidOperationException(job.ErrorMessage);
-            }
-
             if (goal.TradeStyle == StockTradeStyle.NextDayRise)
             {
-                try
-                {
-                    var all = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
-                    var (accepted, notes) = await _nextDayPickFilter.FilterSuggestionsAsync(
-                        goal, all, strict: false, ct: ct);
-                    var passCount = all.Count(s => !s.IsHardRejected);
-                    // 通过 &lt;2：先建硬门槛预筛池，再让 AI 只在池内排序（避免再猜一轮）
-                    if (passCount < 2)
-                    {
-                        _logger.LogInformation(
-                            "NextDay preview pass {Pass}/{Total} for goal {GoalId}, pool-ranked retry",
-                            passCount, all.Count, goal.Id);
-
-                        var extras = all
-                            .Where(s => !string.IsNullOrWhiteSpace(s.Symbol))
-                            .Select(s => (s.Symbol!, s.Name ?? ""))
-                            .ToList();
-                        // 再并入池内近期标的扩大种子
-                        var poolExtras = await _db.StockPoolItems.AsNoTracking()
-                            .OrderByDescending(x => x.CreationTime)
-                            .Take(40)
-                            .Select(x => new { x.Symbol, x.Name })
-                            .ToListAsync(ct);
-                        foreach (var p in poolExtras)
-                            extras.Add((p.Symbol, p.Name));
-
-                        var seedPool = await _nextDayPickFilter.BuildPassingSeedPoolAsync(
-                            goal.ThemePreference, extras, maxTake: 24, ct);
-                        string retryPrompt;
-                        if (seedPool.Count >= 2)
-                        {
-                            retryPrompt = BuildPoolRankRetryPrompt(goal, prompt, notes, all, seedPool);
-                            job.AnalysisSummary = (job.AnalysisSummary ?? "") +
-                                                  $"\n【池内重选】硬门槛预筛通过 {seedPool.Count} 只，交 AI 排序";
-                        }
-                        else
-                        {
-                            retryPrompt = BuildRejectAwareRetryPrompt(goal, prompt, notes, all);
-                            job.AnalysisSummary = (job.AnalysisSummary ?? "") +
-                                                  "\n【拒因重试】预筛池不足，回退拒因提示重试";
-                        }
-
-                        job.Prompt = retryPrompt;
-                        output = await _ai.RunStockPickAsync(retryPrompt, job.InputPayload, ct);
-                        queueItem.OutputPayload = output;
-                        var old2 = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
-                        _db.AiSuggestions.RemoveRange(old2);
-                        ApplyStockPickOutput(job, output, _db);
-                        await _db.SaveChangesAsync(ct);
-
-                        all = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
-                        (accepted, notes) = await _nextDayPickFilter.FilterSuggestionsAsync(
-                            goal, all, strict: false, ct: ct);
-                        passCount = all.Count(s => !s.IsHardRejected);
-                        job.AnalysisSummary += $"；重试后预检通过 {passCount}/{all.Count}；" +
-                                               string.Join("；", notes.Take(6));
-                    }
-                    else if (notes.Count > 0 || accepted.Count < all.Count)
-                    {
-                        job.AnalysisSummary = (job.AnalysisSummary ?? "") +
-                                              $"\n【硬过滤预检】通过 {passCount}/{all.Count}；" +
-                                              string.Join("；", notes.Take(6));
-                    }
-                    else
-                    {
-                        job.AnalysisSummary = (job.AnalysisSummary ?? "") +
-                                              $"\n【硬过滤预检】通过 {passCount}/{all.Count}";
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "NextDay hard-filter preview failed for job {JobId}", job.Id);
-                }
+                await ProcessNextDayRiseScanThenRankAsync(goal, job, queueItem, prompt, ct);
+            }
+            else
+            {
+                await ProcessFreeFormStockPickAsync(goal, job, queueItem, prompt, ct);
             }
 
             goal.StockPickJobId = job.Id;
@@ -534,6 +427,268 @@ public class InvestmentGoalAppService
             queueItem.OutputPayload ??= ex.ToString();
             await _db.SaveChangesAsync(ct);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// 次日预涨：全A扫描硬分主排 → TopK 有限联网补催化 → 系统分与 AI 置信融合排序。
+    /// </summary>
+    private async Task ProcessNextDayRiseScanThenRankAsync(
+        InvestmentGoal goal,
+        AiJob job,
+        AiQueueItem queueItem,
+        string basePrompt,
+        CancellationToken ct)
+    {
+        var poolExtras = await _db.StockPoolItems.AsNoTracking()
+            .OrderByDescending(x => x.CreationTime)
+            .Take(40)
+            .Select(x => new { x.Symbol, x.Name })
+            .ToListAsync(ct);
+        var extras = poolExtras.Select(p => (p.Symbol, p.Name)).ToList();
+
+        var (pool, sourceNote) = await _nextDayPickFilter.BuildFullMarketPassingPoolAsync(
+            goal.ThemePreference, extras, NextDayPickFilterAppService.FullMarketPoolTake, ct);
+
+        if (pool.Count < 2)
+        {
+            job.Status = AiJobStatus.Failed;
+            job.ErrorMessage =
+                $"全A扫描与种子兜底均不足（{sourceNote}）。请稍后重试或放宽题材。";
+            job.CompletedAt = DateTime.UtcNow;
+            goal.Status = InvestmentGoalStatus.Draft;
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException(job.ErrorMessage);
+        }
+
+        var topK = pool
+            .OrderByDescending(p => p.SystemScore)
+            .ThenByDescending(p => p.Rs5dPct ?? -999m)
+            .Take(NextDayPickGuard.AiRankTopK)
+            .ToList();
+
+        var rankPrompt = BuildFullMarketRankPrompt(goal, basePrompt, topK, sourceNote);
+        var searchPayload = JsonSerializer.Serialize(new
+        {
+            goalId = goal.Id,
+            expectedReturnPct = goal.ExpectedReturnPct,
+            horizonDays = goal.HorizonDays,
+            themePreference = goal.ThemePreference,
+            tradeStyle = goal.TradeStyle.ToString(),
+            scanSource = sourceNote,
+            stockPickSearch = new
+            {
+                enabled = true,
+                maxSearches = NextDayPickGuard.StockPickMaxWebSearches
+            },
+            systemRankedPool = topK.Select(p => new
+            {
+                p.Symbol,
+                p.Name,
+                p.SystemScore,
+                p.Rs5dPct,
+                p.AmountYuan,
+                p.NearHighPct,
+                p.SoftNote
+            })
+        });
+
+        job.Prompt = rankPrompt;
+        job.InputPayload = searchPayload;
+        job.AnalysisSummary =
+            $"【全A扫描排序】{sourceNote}；系统硬分 Top{topK.Count} 交 AI 有限联网（≤{NextDayPickGuard.StockPickMaxWebSearches}次）";
+        await _db.SaveChangesAsync(ct);
+
+        var output = await _ai.RunStockPickAsync(rankPrompt, searchPayload, ct);
+        var count = ApplyStockPickOutput(job, output, _db);
+        await _db.SaveChangesAsync(ct);
+
+        if (count == 0)
+        {
+            _logger.LogWarning("NextDay scan-rank returned 0 items for goal {GoalId}, retrying", goal.Id);
+            var retryPrompt = rankPrompt +
+                              "\n\n（系统重试）上一轮 items 为空。必须从【系统硬分候选】中选出 3～5 只并填 confidence。";
+            job.Prompt = retryPrompt;
+            output = await _ai.RunStockPickAsync(retryPrompt, searchPayload, ct);
+            var old = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
+            _db.AiSuggestions.RemoveRange(old);
+            count = ApplyStockPickOutput(job, output, _db);
+            await _db.SaveChangesAsync(ct);
+        }
+
+        queueItem.OutputPayload = output;
+        if (count == 0)
+        {
+            job.Status = AiJobStatus.Failed;
+            job.ErrorMessage = "选股未返回任何候选股票（items 为空）。请重试或检查 Cursor Agent 输出。";
+            job.CompletedAt = DateTime.UtcNow;
+            goal.Status = InvestmentGoalStatus.Draft;
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException(job.ErrorMessage);
+        }
+
+        await FuseAndReorderSuggestionsAsync(job, topK, ct);
+
+        try
+        {
+            var all = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
+            var (accepted, notes) = await _nextDayPickFilter.FilterSuggestionsAsync(
+                goal, all, strict: false, ct: ct);
+            var passCount = all.Count(s => !s.IsHardRejected);
+            job.AnalysisSummary = (job.AnalysisSummary ?? "") +
+                                  $"\n【硬过滤预检】通过 {passCount}/{all.Count}" +
+                                  (notes.Count > 0 ? "；" + string.Join("；", notes.Take(6)) : "");
+            _ = accepted;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "NextDay hard-filter preview failed for job {JobId}", job.Id);
+        }
+
+        await _db.SaveChangesAsync(ct);
+    }
+
+    /// <summary>做T/趋势：保持自由荐股主路径。</summary>
+    private async Task ProcessFreeFormStockPickAsync(
+        InvestmentGoal goal,
+        AiJob job,
+        AiQueueItem queueItem,
+        string prompt,
+        CancellationToken ct)
+    {
+        var output = await _ai.RunStockPickAsync(prompt, job.InputPayload, ct);
+        var count = ApplyStockPickOutput(job, output, _db);
+        await _db.SaveChangesAsync(ct);
+
+        if (count == 0)
+        {
+            _logger.LogWarning("Stock pick returned 0 items for goal {GoalId}, retrying", goal.Id);
+            var retryPrompt = BuildForcedStockPickPrompt(goal, prompt);
+            job.Prompt = retryPrompt;
+            job.InputPayload = JsonSerializer.Serialize(new
+            {
+                goalId = goal.Id,
+                expectedReturnPct = goal.ExpectedReturnPct,
+                horizonDays = goal.HorizonDays,
+                themePreference = goal.ThemePreference,
+                generatedPrompt = retryPrompt,
+                retry = true
+            });
+            output = await _ai.RunStockPickAsync(retryPrompt, job.InputPayload, ct);
+            var old = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
+            _db.AiSuggestions.RemoveRange(old);
+            count = ApplyStockPickOutput(job, output, _db);
+            await _db.SaveChangesAsync(ct);
+        }
+
+        queueItem.OutputPayload = output;
+        if (count == 0)
+        {
+            job.Status = AiJobStatus.Failed;
+            job.ErrorMessage =
+                "选股未返回任何候选股票（items 为空）。请重试或检查 Cursor Agent 输出。";
+            job.CompletedAt = DateTime.UtcNow;
+            goal.Status = InvestmentGoalStatus.Draft;
+            await _db.SaveChangesAsync(ct);
+            throw new InvalidOperationException(job.ErrorMessage);
+        }
+    }
+
+    /// <summary>按 0.65×系统分 + 0.35×AI置信 重排建议，并写回 Payload。</summary>
+    private async Task FuseAndReorderSuggestionsAsync(
+        AiJob job,
+        IReadOnlyList<NextDayPickFilterAppService.NextDaySeedPassDto> systemPool,
+        CancellationToken ct)
+    {
+        var scoreBySymbol = systemPool.ToDictionary(
+            p => p.Symbol,
+            p => p,
+            StringComparer.OrdinalIgnoreCase);
+
+        var suggestions = await _db.AiSuggestions.Where(s => s.AiJobId == job.Id).ToListAsync(ct);
+        if (suggestions.Count == 0) return;
+
+        // 丢弃池外代码（AI 偶发越界）
+        var keep = new List<(AiSuggestion Sug, decimal Final, decimal Sys, decimal? Conf)>();
+        foreach (var s in suggestions)
+        {
+            if (string.IsNullOrWhiteSpace(s.Symbol) || !scoreBySymbol.TryGetValue(s.Symbol, out var seed))
+            {
+                s.IsHardRejected = true;
+                s.FilterRejectReason = "不在系统硬分候选池内";
+                continue;
+            }
+
+            decimal? confN = NextDayPickGuard.TryParseConfidence(s.PayloadJson, out var c) ? c : null;
+            var final = NextDayPickGuard.FuseRankScore(seed.SystemScore, confN);
+            keep.Add((s, final, seed.SystemScore, confN));
+        }
+
+        if (keep.Count == 0) return;
+
+        foreach (var (sug, final, sys, conf) in keep)
+        {
+            sug.PayloadJson = MergeScoreIntoPayload(sug.PayloadJson, sys, conf, final);
+            if (!string.IsNullOrWhiteSpace(sug.Reason) && !sug.Reason.Contains("融合分", StringComparison.Ordinal))
+                sug.Reason = $"[融合分{final:0.#}/系统{sys:0.#}] {sug.Reason}";
+        }
+
+        var ordered = keep
+            .OrderByDescending(x => x.Final)
+            .ThenByDescending(x => x.Sys)
+            .Select(x => CloneSuggestion(x.Sug))
+            .ToList();
+        var rejected = suggestions
+            .Where(s => s.IsHardRejected)
+            .Select(CloneSuggestion)
+            .ToList();
+
+        _db.AiSuggestions.RemoveRange(suggestions);
+        await _db.SaveChangesAsync(ct);
+
+        foreach (var s in ordered.Concat(rejected))
+            _db.AiSuggestions.Add(s);
+
+        job.AnalysisSummary = (job.AnalysisSummary ?? "") +
+                              $"\n【融合排序】wSys={NextDayPickGuard.FuseWeightSystem:0.##} wAi={NextDayPickGuard.FuseWeightAi:0.##}；保留 {ordered.Count} 只";
+        await _db.SaveChangesAsync(ct);
+    }
+
+    private static AiSuggestion CloneSuggestion(AiSuggestion s) => new()
+    {
+        AiJobId = s.AiJobId,
+        PayloadJson = s.PayloadJson,
+        Symbol = s.Symbol,
+        Name = s.Name,
+        Reason = s.Reason,
+        SelectionLogic = s.SelectionLogic,
+        Risk = s.Risk,
+        IsAccepted = s.IsAccepted,
+        IsHardRejected = s.IsHardRejected,
+        FilterRejectReason = s.FilterRejectReason,
+        ReviewedAt = s.ReviewedAt,
+        ReviewedBy = s.ReviewedBy
+    };
+
+    private static string MergeScoreIntoPayload(
+        string? payloadJson,
+        decimal systemScore,
+        decimal? aiConfidence,
+        decimal finalScore)
+    {
+        try
+        {
+            var node = JsonNode.Parse(string.IsNullOrWhiteSpace(payloadJson) ? "{}" : payloadJson) as JsonObject
+                       ?? new JsonObject();
+            node["systemScore"] = systemScore;
+            if (aiConfidence.HasValue)
+                node["confidence"] = aiConfidence.Value;
+            node["finalScore"] = finalScore;
+            return node.ToJsonString();
+        }
+        catch
+        {
+            return payloadJson ?? "{}";
         }
     }
 
@@ -1016,8 +1171,7 @@ public class InvestmentGoalAppService
         {
             var themeCls = NextDayPickGuard.ClassifyTheme(goal.ThemePreference);
             parts.Add(
-                "【选股类型】次日上涨预选：综合当日行情与量能、近史强弱、题材偏好、近期新闻与热点，" +
-                "预选下一交易日更可能上涨的具体 A 股；不做日内高频做T；" +
+                "【选股类型】次日上涨预选：系统已全A成交额扫描+硬门槛打分；你只对系统硬分候选做排序与催化补强，禁止池外荐股；" +
                 $"隔日温和目标约 {goal.ExpectedReturnPct}%（已钳制≤{NextDayPickGuard.MaxExpectedReturnPct}%）；" +
                 "主 KPI 是方向命中与相对创业板指超额，不是冲涨停。");
             parts.Add(
@@ -1031,8 +1185,8 @@ public class InvestmentGoalAppService
                     ? " " + (NextDayPickGuard.ThemeClassHint(themeCls) ?? "")
                     : ""));
             parts.Add(
-                "items 必须含 symbol,name,reason,risk，并尽量含 thesis,catalystType,confidence(0-1),invalidation；" +
-                "弱市日可少于 3 只但禁止空 items；非弱市请输出 8～10 只具体代码（预检会砍一截，目标留 2～4 只），禁止只写分析不给 items。");
+                "items 必须含 symbol,name,reason,risk,confidence(0-1)，并尽量含 thesis,catalystType,invalidation；" +
+                "弱市日可少于 3 只但禁止空 items；从系统候选中选 3～5 只，禁止只写分析不给 items。");
         }
         else if (goal.TradeStyle == StockTradeStyle.TrendSwing)
         {
@@ -1060,12 +1214,9 @@ public class InvestmentGoalAppService
         if (goal.TradeStyle == StockTradeStyle.NextDayRise)
         {
             return
-                $"请推荐 8~10 只下一交易日更可能上涨的具体 A 股（必须含 6 位代码与简称；预检后目标留 2～4 只）。" +
-                $"题材偏好「{goal.ThemePreference}」；隔日温和目标约 {goal.ExpectedReturnPct}%（≤{NextDayPickGuard.MaxExpectedReturnPct}%）；" +
-                "主目标：绝对收涨且相对创业板指不弱；必须消化 nextDayPickCalibration 与可计算硬门槛；" +
-                "禁止纯「重大利好」叙事催化；排除 ST、明显追高与极弱相对强弱；同行业≤阈值；" +
-                "指数弱日宁缺毋滥（可少于3只但禁止空 items）；" +
-                "字段含 symbol,name,reason,risk，并尽量含 thesis,catalystType,confidence,invalidation；" +
+                $"对系统全A扫描硬分候选做次日预涨排序（题材「{goal.ThemePreference}」仅偏好；目标约 {goal.ExpectedReturnPct}%）。" +
+                "只能从候选池选 3～5 只；可用有限 webSearch 补催化/风险；必须给 confidence(0-1)；" +
+                "主目标：绝对收涨且相对创业板指不弱；禁止池外代码与纯重大利好空叙事；" +
                 "返回 JSON：analysis、items[{symbol,name,reason,risk,thesis,catalystType,confidence,invalidation}]。";
         }
 
@@ -1150,7 +1301,34 @@ public class InvestmentGoalAppService
                "\n约束摘要：\n" + Truncate(previousPrompt, 1000);
     }
 
-    /// <summary>硬门槛预筛池内排序：AI 只能从已过检代码中挑 3～5 只并写理由。</summary>
+    /// <summary>全A硬分 TopK：AI 有限联网补催化，按置信排序素材（最终由系统融合分裁定）。</summary>
+    private static string BuildFullMarketRankPrompt(
+        InvestmentGoal goal,
+        string previousPrompt,
+        IReadOnlyList<NextDayPickFilterAppService.NextDaySeedPassDto> pool,
+        string sourceNote)
+    {
+        var poolLines = pool.Select(p =>
+        {
+            var rs = p.Rs5dPct.HasValue ? $"RS5={p.Rs5dPct:0.##}%" : "RS5=?";
+            var soft = string.IsNullOrWhiteSpace(p.SoftNote) ? "" : $" Soft={p.SoftNote}";
+            var amt = p.AmountYuan.HasValue ? $"额={p.AmountYuan:N0}" : "额=?";
+            var near = p.NearHighPct.HasValue ? $"距高={p.NearHighPct:0.#}%" : "";
+            return $"- {p.Symbol} {p.Name} | 系统分={p.SystemScore:0.#} | {rs} | {amt} {near}{soft}";
+        });
+
+        return
+            $"题材「{goal.ThemePreference}」仅作排序偏好（允许跨题材），次日预涨。" +
+            $"【扫描来源】{sourceNote}。" +
+            "下列为系统硬分 Top 候选（已过真源日K硬门槛）。" +
+            $"你只能从下列池中选 3～5 只；可用 webSearch 查个股/板块短讯与风险，全池合计≤{NextDayPickGuard.StockPickMaxWebSearches}次；" +
+            "为每只给出 confidence(0-1)（自评次日偏多把握，非精确概率）与次日逻辑；禁止池外代码；勿编造未检索到的「重大利好」。" +
+            "\n【系统硬分候选】\n" + string.Join("\n", poolLines) +
+            "\n返回 JSON：analysis、items[{symbol,name,reason,risk,thesis,catalystType,confidence,invalidation}]。" +
+            "\n约束摘要：\n" + Truncate(previousPrompt, 600);
+    }
+
+    /// <summary>硬门槛预筛池内排序（兜底兼容）。</summary>
     private static string BuildPoolRankRetryPrompt(
         InvestmentGoal goal,
         string previousPrompt,
@@ -1162,21 +1340,8 @@ public class InvestmentGoalAppService
             .Where(s => s.IsHardRejected && !string.IsNullOrWhiteSpace(s.Symbol))
             .Select(s => s.Symbol)
             .Take(10));
-        var poolLines = pool.Select(p =>
-        {
-            var rs = p.Rs5dPct.HasValue ? $"RS5={p.Rs5dPct:0.##}%" : "RS5=?";
-            var soft = string.IsNullOrWhiteSpace(p.SoftNote) ? "" : $"（{p.SoftNote}）";
-            return $"- {p.Symbol} {p.Name} | {rs}{soft}";
-        });
-
-        return
-            $"题材「{goal.ThemePreference}」，次日预涨池内重选。" +
-            "下列代码已通过系统真源日K硬门槛预筛（非弱市不强制 RS≥1.5%；流动性预检≥约4000万）。" +
-            "你只能从下列池中选 3～5 只（优先 RS5 更高、无 Soft 标注），写清次日逻辑；禁止输出池外代码。" +
-            (string.IsNullOrWhiteSpace(failedSyms) ? "" : $"\n上轮未过检请勿再推：{failedSyms}") +
-            "\n【已过检候选池】\n" + string.Join("\n", poolLines) +
-            "\n返回 JSON：analysis、items[{symbol,name,reason,risk,thesis,catalystType,confidence,invalidation}]。" +
-            "\n约束摘要：\n" + Truncate(previousPrompt, 600);
+        return BuildFullMarketRankPrompt(goal, previousPrompt, pool, "种子/附加兜底池") +
+               (string.IsNullOrWhiteSpace(failedSyms) ? "" : $"\n上轮未过检请勿再推：{failedSyms}");
     }
 
     private static string Truncate(string? s, int n)

@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 /**
  * StockSim Cursor Agent 桥接：从 stdin 读任务 JSON，调用本地 Agent.prompt，向 stdout 写结果 JSON。
  *
@@ -55,7 +55,23 @@ function extractJsonObject(text) {
   return null;
 }
 
-function buildStockPickPrompt(userPrompt, payloadJson) {
+function parseStockPickSearch(payloadJson) {
+  try {
+    const p = JSON.parse(payloadJson || "{}");
+    const s = p.stockPickSearch || {};
+    const enabled = s.enabled === true;
+    const maxSearches = Math.max(0, Number(s.maxSearches || 0) || 0);
+    return { enabled: enabled && maxSearches > 0, maxSearches };
+  } catch {
+    return { enabled: false, maxSearches: 0 };
+  }
+}
+
+function buildStockPickPrompt(userPrompt, payloadJson, stockPickSearch) {
+  const searchHint = stockPickSearch?.enabled
+    ? `\n- 允许使用 webSearch 查询候选股/所属板块近期短讯与风险，全任务合计最多 ${stockPickSearch.maxSearches} 次；勿对池外代码检索；检索后写入 risk/thesis，禁止编造未检索到的重大利好\n- 每只必须填 confidence（0~1，自评次日偏多把握，非精确概率）`
+    : `\n- 本次禁止联网检索；依据提示词与上下文中的系统硬分/行情字段判断`;
+
   return `你是 A 股模拟做T系统的选股助手。根据用户提示词给出候选股票，必须严格只输出一个 JSON 对象（不要 Markdown，不要解释），字段如下：
 {
   "analysis": "中文分析说明，多行可含换行",
@@ -66,7 +82,11 @@ function buildStockPickPrompt(userPrompt, payloadJson) {
       "name": "中文简称",
       "reason": "一句话入选理由",
       "logic": "该股选取逻辑：为何匹配目标收益/周期/题材、流动性与做T适配性（可多句）",
-      "risk": "主要风险"
+      "risk": "主要风险",
+      "confidence": 0.6,
+      "thesis": "次日逻辑（可选）",
+      "catalystType": "催化类型（可选）",
+      "invalidation": "证伪条件（可选）"
     }
   ],
   "note": "可选备注"
@@ -74,9 +94,11 @@ function buildStockPickPrompt(userPrompt, payloadJson) {
 约束：
 - items 1~5 只真实可交易的 A 股（沪深主板/创业板/科创板），不要港股美股
 - symbol 仅数字代码（如 600519），不要带交易所前缀
+- 若提示词给出【系统硬分候选】/候选池，只能从池内选，禁止池外代码
 - 每只股票必须填写 logic（选取逻辑），便于历史查阅
 - 紧扣用户提示词与目标上下文（预期收益、周期、题材），不要固定输出招商银行/五粮液除非提示词确实要求
-- 这是模拟建议，非投资建议
+- 禁止改仓库、禁止 shell
+- 这是模拟建议，非投资建议${searchHint}
 
 用户提示词：
 ${userPrompt}
@@ -242,6 +264,8 @@ async function main() {
 
   const forecastSearch =
     type === "ForecastOnly" ? parseForecastSearch(task.payloadJson) : { enabled: false, maxSearches: 0, deep: false };
+  const stockPickSearch =
+    type === "StockPick" ? parseStockPickSearch(task.payloadJson) : { enabled: false, maxSearches: 0 };
 
   let message;
   if (type === "ForecastOnly") {
@@ -251,12 +275,15 @@ async function main() {
   } else if (type === "GoalToPrompt") {
     message = buildGoalToPrompt(prompt, task.payloadJson);
   } else {
-    message = buildStockPickPrompt(prompt, task.payloadJson);
+    message = buildStockPickPrompt(prompt, task.payloadJson, stockPickSearch);
   }
 
-  // ForecastOnly 条件/深度检索仅开放 webSearch；其余任务保持纯文本，禁止改仓库
+  // ForecastOnly / 次日预涨 StockPick（payload.stockPickSearch）可开 webSearch；禁止改仓库
   const tools =
-    type === "ForecastOnly" && forecastSearch.enabled ? ["webSearch"] : [];
+    (type === "ForecastOnly" && forecastSearch.enabled) ||
+    (type === "StockPick" && stockPickSearch.enabled)
+      ? ["webSearch"]
+      : [];
 
   const options = {
     model: { id: modelId },

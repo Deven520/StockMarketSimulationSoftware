@@ -213,6 +213,12 @@ public sealed class CursorSdkAiClient : ICursorAiClient
                 "ForecastOnly timeout={Timeout}s deep={Deep} search={Search}",
                 timeoutSec, deep, search);
         }
+        else if (string.Equals(type, "StockPick", StringComparison.OrdinalIgnoreCase)
+                 && LooksLikeStockPickSearchEnabled(payloadJson))
+        {
+            timeoutSec = Math.Max(timeoutSec, 360);
+            _logger?.LogInformation("StockPick timeout={Timeout}s search=true", timeoutSec);
+        }
 
         var apiKey = ResolveApiKey();
 
@@ -246,6 +252,24 @@ public sealed class CursorSdkAiClient : ICursorAiClient
             if (!doc.RootElement.TryGetProperty("forecastSearch", out var fs)) return false;
             if (fs.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True) return true;
             if (fs.TryGetProperty("maxSearches", out var ms) && ms.TryGetInt32(out var n) && n > 0) return true;
+        }
+        catch
+        {
+            /* ignore */
+        }
+
+        return false;
+    }
+
+    private static bool LooksLikeStockPickSearchEnabled(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (!doc.RootElement.TryGetProperty("stockPickSearch", out var s)) return false;
+            if (s.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True) return true;
+            if (s.TryGetProperty("maxSearches", out var ms) && ms.TryGetInt32(out var n) && n > 0) return true;
         }
         catch
         {

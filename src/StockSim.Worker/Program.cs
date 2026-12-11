@@ -67,6 +67,17 @@ builder.Services.AddHttpClient<IStockSuggestProvider, EastMoneyStockSuggestProvi
     UseProxy = true,
     AutomaticDecompression = System.Net.DecompressionMethods.All
 });
+builder.Services.AddHttpClient<IMarketScreenerProvider, EastMoneyMarketScreenerProvider>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(45);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+    client.DefaultRequestHeaders.TryAddWithoutValidation("Referer", "https://quote.eastmoney.com/");
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    UseProxy = true,
+    AutomaticDecompression = System.Net.DecompressionMethods.All
+});
 builder.Services.AddHostedService<StrategyWorker>();
 builder.Services.AddHostedService<DailySettlementWorker>();
 builder.Services.AddHostedService<DailyTReviewWorker>();

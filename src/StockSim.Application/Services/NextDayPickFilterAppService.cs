@@ -14,17 +14,25 @@ namespace StockSim.Application.Services;
 /// </summary>
 public sealed class NextDayPickFilterAppService
 {
+    public const int FullMarketScanRows = 400;
+    public const int FullMarketDetailTake = 100;
+    public const int FullMarketPoolTake = 30;
+    private const int FullMarketDetailConcurrency = 6;
+
     private readonly IStockSimDataStore _db;
     private readonly IStockDetailProvider _details;
+    private readonly IMarketScreenerProvider _screener;
     private readonly ILogger<NextDayPickFilterAppService> _logger;
 
     public NextDayPickFilterAppService(
         IStockSimDataStore db,
         IStockDetailProvider details,
+        IMarketScreenerProvider screener,
         ILogger<NextDayPickFilterAppService> logger)
     {
         _db = db;
         _details = details;
+        _screener = screener;
         _logger = logger;
     }
 
@@ -288,7 +296,65 @@ public sealed class NextDayPickFilterAppService
     }
 
     /// <summary>
-    /// 用板块种子 + 附加代码做真源日K预筛，返回已过硬门槛的池（供 AI 池内重选）。
+    /// 全 A 成交额扫描 → 粗筛 → 日K硬门槛 → 过检池（供 AI 排序）。
+    /// 扫描失败或过检不足时回退板块种子 + extra。
+    /// </summary>
+    public async Task<(IReadOnlyList<NextDaySeedPassDto> Pool, string SourceNote)> BuildFullMarketPassingPoolAsync(
+        string? themePreference,
+        IEnumerable<(string Symbol, string Name)>? fallbackExtras = null,
+        int maxTake = FullMarketPoolTake,
+        CancellationToken ct = default)
+    {
+        maxTake = Math.Clamp(maxTake, 2, 60);
+        IReadOnlyList<MarketScanRow> scan = Array.Empty<MarketScanRow>();
+        try
+        {
+            scan = await _screener.ScanAShareByAmountAsync(FullMarketScanRows, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Full-market amount scan failed");
+        }
+
+        var coarse = NextDayPickGuard.CoarseFilterMarketScan(
+            scan,
+            NextDayPickGuard.PreviewMinAmountYuan,
+            FullMarketDetailTake);
+
+        if (coarse.Count >= 2)
+        {
+            var passed = await HardFilterCandidatesAsync(
+                themePreference,
+                coarse.Select(r => (r.Symbol, r.Name)),
+                maxTake,
+                ct);
+            if (passed.Count >= 2)
+            {
+                return (passed,
+                    $"全A成交额扫描{scan.Count}→粗筛{coarse.Count}→硬门槛过检{passed.Count}");
+            }
+
+            _logger.LogInformation(
+                "Full-market hard filter pass {Pass}/{Coarse}, falling back to seeds",
+                passed.Count, coarse.Count);
+        }
+        else
+        {
+            _logger.LogInformation(
+                "Full-market coarse pool {Count} too small, falling back to seeds",
+                coarse.Count);
+        }
+
+        var seedPool = await BuildPassingSeedPoolAsync(
+            themePreference, fallbackExtras, maxTake, ct);
+        return (seedPool,
+            seedPool.Count >= 2
+                ? $"扫描不足，回退种子/附加池过检{seedPool.Count}"
+                : $"扫描与种子均不足（种子过检{seedPool.Count}）");
+    }
+
+    /// <summary>
+    /// 用板块种子 + 附加代码做真源日K预筛，返回已过硬门槛的池（供 AI 池内重选兜底）。
     /// </summary>
     public async Task<IReadOnlyList<NextDaySeedPassDto>> BuildPassingSeedPoolAsync(
         string? themePreference,
@@ -332,42 +398,104 @@ public sealed class NextDayPickFilterAppService
             }
         }
 
-        var passed = new List<NextDaySeedPassDto>();
-        foreach (var (symbol, name) in candidates)
+        return await HardFilterCandidatesAsync(
+            themePreference, candidates, maxTake, ct, thresholds, index, asOf, weak);
+    }
+
+    private async Task<IReadOnlyList<NextDaySeedPassDto>> HardFilterCandidatesAsync(
+        string? themePreference,
+        IEnumerable<(string Symbol, string Name)> candidates,
+        int maxTake,
+        CancellationToken ct,
+        NextDayPickThresholds? thresholds = null,
+        StockDetailBundle? index = null,
+        DateTime? asOfDate = null,
+        bool? weakMarket = null)
+    {
+        thresholds ??= await GetCalibratedThresholdsAsync(ct);
+        var asOf = asOfDate ?? DateTime.Today;
+        if (index is null)
         {
-            if (passed.Count >= maxTake) break;
-            StockDetailBundle? detail = null;
             try
             {
-                detail = await _details.GetDetailAsync(symbol, name, ct);
+                index = await _details.GetDetailAsync(
+                    NextDayPickReviewAppService.IndexSymbol, "创业板指", ct);
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Seed detail failed {Symbol}", symbol);
+                _logger.LogDebug(ex, "Index unavailable for hard filter");
             }
+        }
 
-            var verdict = NextDayPickGuard.EvaluateLiquidityAndPath(
-                detail, index, thresholds, asOf);
-            // 严格失败跳过；SoftSkip（多为流动性偏弱但强弱过关）可进池
-            if (!verdict.Accepted && !verdict.SoftSkip)
-                continue;
-            if (!verdict.Accepted && verdict.SoftSkip
-                && !(verdict.Reason?.Contains("流动性", StringComparison.Ordinal) ?? false))
-                continue;
+        var weak = weakMarket ?? NextDayPickGuard.IsWeakMarketDay(
+            NextDayPickGuard.TryIndexReturn1d(index, asOf), thresholds);
+        thresholds = NextDayPickGuard.AdjustForThemeAndSession(
+            thresholds, themePreference, weak, preview: true);
 
-            var displayName = !string.IsNullOrWhiteSpace(detail?.Board?.Name)
-                ? detail!.Board!.Name
-                : name;
-            passed.Add(new NextDaySeedPassDto(
-                symbol,
-                displayName ?? symbol,
-                verdict.Rs5dPct,
-                verdict.Stock5dPct,
-                !verdict.Accepted ? verdict.Reason : null));
+        var list = candidates
+            .Where(c => !string.IsNullOrWhiteSpace(c.Symbol))
+            .GroupBy(c => c.Symbol.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Symbol: g.Key, Name: g.First().Name ?? ""))
+            .ToList();
+
+        var passed = new List<NextDaySeedPassDto>();
+        using var gate = new SemaphoreSlim(FullMarketDetailConcurrency);
+        var tasks = list.Select(async item =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                StockDetailBundle? detail = null;
+                try
+                {
+                    detail = await _details.GetDetailAsync(item.Symbol, item.Name, ct);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Detail failed {Symbol}", item.Symbol);
+                }
+
+                var verdict = NextDayPickGuard.EvaluateLiquidityAndPath(
+                    detail, index, thresholds, asOf);
+                if (!verdict.Accepted && !verdict.SoftSkip)
+                    return null;
+                if (!verdict.Accepted && verdict.SoftSkip
+                    && !(verdict.Reason?.Contains("流动性", StringComparison.Ordinal) ?? false))
+                    return null;
+
+                var displayName = !string.IsNullOrWhiteSpace(detail?.Board?.Name)
+                    ? detail!.Board!.Name
+                    : item.Name;
+                var soft = !verdict.Accepted ? verdict.Reason : null;
+                var amount = NextDayPickGuard.TryLastAmountYuan(detail, asOf);
+                var nearHigh = NextDayPickGuard.TryNearHighPct(detail, asOf);
+                var score = NextDayPickGuard.ComputeSystemScore(
+                    verdict.Rs5dPct, amount, soft is not null, nearHigh);
+                return new NextDaySeedPassDto(
+                    item.Symbol,
+                    displayName ?? item.Symbol,
+                    verdict.Rs5dPct,
+                    verdict.Stock5dPct,
+                    soft,
+                    score,
+                    amount,
+                    nearHigh);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        var results = await Task.WhenAll(tasks);
+        foreach (var r in results)
+        {
+            if (r is not null) passed.Add(r);
         }
 
         return passed
-            .OrderByDescending(p => p.Rs5dPct ?? -999m)
+            .OrderByDescending(p => p.SystemScore)
+            .ThenByDescending(p => p.Rs5dPct ?? -999m)
             .Take(maxTake)
             .ToList();
     }
@@ -377,7 +505,10 @@ public sealed class NextDayPickFilterAppService
         string Name,
         decimal? Rs5dPct,
         decimal? Stock5dPct,
-        string? SoftNote);
+        string? SoftNote,
+        decimal SystemScore = 0,
+        decimal? AmountYuan = null,
+        decimal? NearHighPct = null);
 
     /// <summary>Goals 页三块选择器 + 命中率芯片目录。</summary>
     public async Task<NextDayThemeComposerCatalogDto> GetThemeComposerCatalogAsync(CancellationToken ct = default)

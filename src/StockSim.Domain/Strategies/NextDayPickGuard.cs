@@ -729,6 +729,118 @@ public static class NextDayPickGuard
     public static bool IsStarBoardSymbol(string? symbol) =>
         !string.IsNullOrWhiteSpace(symbol)
         && symbol.Trim().StartsWith("688", StringComparison.Ordinal);
+
+    /// <summary>
+    /// 全 A 截面粗筛：去 ST/退市标记、成交额门槛；按成交额降序最多 take 只（不拉日K）。
+    /// </summary>
+    public static IReadOnlyList<MarketScanRow> CoarseFilterMarketScan(
+        IEnumerable<MarketScanRow> rows,
+        decimal minAmountYuan = PreviewMinAmountYuan,
+        int take = 100)
+    {
+        take = Math.Clamp(take, 1, 500);
+        return rows
+            .Where(r => !string.IsNullOrWhiteSpace(r.Symbol) && r.Symbol.Length == 6)
+            .Where(r => !IsExcludedScanName(r.Name))
+            .Where(r => r.Amount >= minAmountYuan)
+            .OrderByDescending(r => r.Amount)
+            .Take(take)
+            .ToList();
+    }
+
+    /// <summary>名称含 ST / *ST / 退 等则排除。</summary>
+    public static bool IsExcludedScanName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var n = name.Trim();
+        if (n.Contains('退', StringComparison.Ordinal)) return true;
+        // *ST / ST / S*ST
+        if (n.Contains("ST", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>系统硬分权重（与 AI 置信融合时用）。</summary>
+    public const decimal FuseWeightSystem = 0.65m;
+    /// <summary>AI 置信权重。</summary>
+    public const decimal FuseWeightAi = 0.35m;
+    /// <summary>交 AI 联网补催化的 TopK。</summary>
+    public const int AiRankTopK = 10;
+    /// <summary>选股联网检索总次数上限。</summary>
+    public const int StockPickMaxWebSearches = 8;
+
+    /// <summary>
+    /// 系统硬分 0～100：RS5 + 成交额对数 + 距20日高空间 − Soft 惩罚。
+    /// </summary>
+    public static decimal ComputeSystemScore(
+        decimal? rs5dPct,
+        decimal? amountYuan,
+        bool hasSoftNote,
+        decimal? nearHighPct = null)
+    {
+        // RS：-5%→0，+8%→55
+        var rs = rs5dPct ?? 0m;
+        var rsScore = Clamp01((rs + 5m) / 13m) * 55m;
+
+        // 成交额：约 40M→0，约 1B→30
+        var amtScore = 0m;
+        if (amountYuan is > 0)
+        {
+            var log = (decimal)Math.Log10((double)Math.Max(amountYuan.Value, 1m));
+            amtScore = Clamp01((log - 7.5m) / 2.0m) * 30m;
+        }
+
+        // 距20日高：越大越好，≥8% 给满 15
+        var roomScore = nearHighPct is { } nh
+            ? Clamp01(nh / 8m) * 15m
+            : 8m;
+
+        var softPen = hasSoftNote ? 15m : 0m;
+        return Math.Round(Clamp(rsScore + amtScore + roomScore - softPen, 0m, 100m), 2);
+    }
+
+    /// <summary>从已过检日K明细估算距20日高点%（越大越远离追高）。</summary>
+    public static decimal? TryNearHighPct(StockDetailBundle? detail, DateTime asOf)
+    {
+        var bars = detail?.DailyBars?
+            .Where(b => b.Date.Date <= asOf.Date && b.Close > 0)
+            .OrderBy(b => b.Date)
+            .ToList();
+        if (bars is null || bars.Count < 6) return null;
+        var last = bars[^1];
+        var lookback = bars.TakeLast(21).ToList();
+        var prior = lookback.Count > 1 ? lookback.Take(lookback.Count - 1).ToList() : lookback;
+        var high20 = prior.Count > 0 ? prior.Max(b => b.High) : last.High;
+        if (high20 <= 0) return null;
+        return Math.Round((high20 - last.Close) / high20 * 100m, 2);
+    }
+
+    public static decimal? TryLastAmountYuan(StockDetailBundle? detail, DateTime asOf)
+    {
+        var last = detail?.DailyBars?
+            .Where(b => b.Date.Date <= asOf.Date && b.Close > 0)
+            .OrderBy(b => b.Date)
+            .LastOrDefault();
+        return last is { Amount: > 0 } ? last.Amount : null;
+    }
+
+    /// <summary>融合分 0～100：wSys×系统分 + wAi×AI置信(缺省 0.5)。</summary>
+    public static decimal FuseRankScore(
+        decimal systemScore0to100,
+        decimal? aiConfidence0to1,
+        decimal wSystem = FuseWeightSystem,
+        decimal wAi = FuseWeightAi)
+    {
+        var sys = Clamp(systemScore0to100, 0m, 100m) / 100m;
+        var ai = Clamp(aiConfidence0to1 ?? 0.5m, 0m, 1m);
+        var wSum = wSystem + wAi;
+        if (wSum <= 0) wSum = 1m;
+        return Math.Round((wSystem / wSum * sys + wAi / wSum * ai) * 100m, 2);
+    }
+
+    private static decimal Clamp(decimal v, decimal lo, decimal hi) =>
+        v < lo ? lo : (v > hi ? hi : v);
+
+    private static decimal Clamp01(decimal v) => Clamp(v, 0m, 1m);
 }
 
 public sealed record NextDayPickThresholds(

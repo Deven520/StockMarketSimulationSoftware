@@ -415,4 +415,42 @@ public class NextDayPickGuardTests
         Assert.Equal("半导体超跌反弹", composed.Theme);
         Assert.Equal(NextDayThemeClass.Ok, composed.ThemeClass);
     }
+
+    [Fact]
+    public void CoarseFilter_Drops_ST_And_Low_Amount()
+    {
+        var rows = new[]
+        {
+            new MarketScanRow { Symbol = "600000", Name = "浦发银行", Amount = 80_000_000m, Last = 10, ChangePercent = 1, TurnoverRate = 1, AsOf = DateTime.Now },
+            new MarketScanRow { Symbol = "600001", Name = "ST示例", Amount = 200_000_000m, Last = 3, ChangePercent = 2, TurnoverRate = 1, AsOf = DateTime.Now },
+            new MarketScanRow { Symbol = "600002", Name = "退市整理", Amount = 200_000_000m, Last = 1, ChangePercent = 0, TurnoverRate = 1, AsOf = DateTime.Now },
+            new MarketScanRow { Symbol = "600003", Name = "小额", Amount = 10_000_000m, Last = 5, ChangePercent = 1, TurnoverRate = 1, AsOf = DateTime.Now },
+            new MarketScanRow { Symbol = "600004", Name = "白云机场", Amount = 120_000_000m, Last = 12, ChangePercent = 0.5m, TurnoverRate = 1, AsOf = DateTime.Now },
+        };
+        var passed = NextDayPickGuard.CoarseFilterMarketScan(rows, NextDayPickGuard.PreviewMinAmountYuan, 10);
+        Assert.Equal(2, passed.Count);
+        Assert.Equal("600004", passed[0].Symbol); // higher amount first
+        Assert.Equal("600000", passed[1].Symbol);
+    }
+
+    [Fact]
+    public void ComputeSystemScore_Prefers_Higher_Rs_And_Penalizes_Soft()
+    {
+        var strong = NextDayPickGuard.ComputeSystemScore(6m, 200_000_000m, hasSoftNote: false, nearHighPct: 6m);
+        var soft = NextDayPickGuard.ComputeSystemScore(6m, 200_000_000m, hasSoftNote: true, nearHighPct: 6m);
+        var weak = NextDayPickGuard.ComputeSystemScore(-3m, 50_000_000m, hasSoftNote: false, nearHighPct: 1m);
+        Assert.True(strong > soft);
+        Assert.True(strong > weak);
+        Assert.InRange(strong, 0m, 100m);
+    }
+
+    [Fact]
+    public void FuseRankScore_Weights_System_Over_Ai()
+    {
+        // 系统满分 + AI 低置信 应高于 系统很低 + AI 满分（0.65/0.35）
+        var a = NextDayPickGuard.FuseRankScore(100m, 0.2m);
+        var b = NextDayPickGuard.FuseRankScore(20m, 1.0m);
+        Assert.True(a > b);
+        Assert.Equal(50m, NextDayPickGuard.FuseRankScore(50m, null)); // AI 缺省 0.5 → 50
+    }
 }
