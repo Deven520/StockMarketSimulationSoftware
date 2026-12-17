@@ -158,7 +158,7 @@
             <th class="pool-sort" data-sort="dayPnl" title="点击排序"><span class="pool-th-label">今日盈亏</span></th>
             <th class="pool-sort" data-sort="cash" title="点击排序"><span class="pool-th-label">可用资金</span></th>
             <th class="pool-sort" data-sort="equity" title="可用资金+持股市值；括号为相对初始资金盈亏%；点击排序"><span class="pool-th-label">当前总资产</span></th>
-            <th title="目标日高低价预测（交易日15:00前=当日，否则下一交易日）；括号内为相对昨收涨跌幅%；近史AI/ATR准确率">@forecastCol</th>
+            <th title="目标日高低价预测（交易日15:00前=当日，否则下一交易日）；括号内涨跌幅%：开市相对昨收，盘前/休市相对最新价(上收)；近史AI/ATR准确率">@forecastCol</th>
             <th>专属策略</th>
             <th>策略状态</th>
             <th title="操作「预测风险」：下一交易日下跌风险；括号内为近史方向命中率">次日风险</th>
@@ -281,7 +281,7 @@
                         var loPct = i.PredictedLowChgPct;
                         var hiCls = hiPct is null ? "text-muted" : (hiPct >= 0 ? "text-danger" : "text-success");
                         var loCls = loPct is null ? "text-muted" : (loPct >= 0 ? "text-danger" : "text-success");
-                        <div class="small" title="相对昨收 @(i.ForecastRefClose?.ToString("N2") ?? "-")">
+                        <div class="small" title="相对基准 @(i.ForecastRefClose?.ToString("N2") ?? "-")（开市=昨收，盘前/休市=最新价）">
                             <span class="@hiCls">@(hiPct is null ? "-" : $"{(hiPct >= 0 ? "+" : "")}{hiPct:0.00}%")</span>
                             <span class="text-muted"> / </span>
                             <span class="@loCls">@(loPct is null ? "-" : $"{(loPct >= 0 ? "+" : "")}{loPct:0.00}%")</span>

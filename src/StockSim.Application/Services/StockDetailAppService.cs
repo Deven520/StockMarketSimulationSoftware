@@ -240,15 +240,15 @@ public class StockDetailAppService
             atrAvgBySymbol.TryGetValue(item.Symbol, out var atrAvg);
             riskBySymbol.TryGetValue(item.Symbol, out var risk);
             quoteBySymbol.TryGetValue(item.Symbol, out var q);
-            var refClose = q?.PreClose is > 0 ? q.PreClose : null;
+            // 盘前/休市用最新价(上收)，开市用昨收，避免 PreClose 落后一天导致涨跌幅虚高
+            var refClose = PriceForecastMetrics.ResolveForecastDisplayRefClose(
+                q?.Last, q?.PreClose, marketOpen);
             decimal? highChg = null;
             decimal? lowChg = null;
-            if (refClose is > 0 && fc is not null)
+            if (fc is not null)
             {
-                if (fc.PredictedHigh > 0)
-                    highChg = Math.Round((fc.PredictedHigh - refClose.Value) / refClose.Value * 100m, 2);
-                if (fc.PredictedLow > 0)
-                    lowChg = Math.Round((fc.PredictedLow - refClose.Value) / refClose.Value * 100m, 2);
+                highChg = PriceForecastMetrics.ForecastPriceChgPct(fc.PredictedHigh, refClose);
+                lowChg = PriceForecastMetrics.ForecastPriceChgPct(fc.PredictedLow, refClose);
             }
 
             string statusText;

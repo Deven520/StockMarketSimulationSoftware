@@ -173,7 +173,12 @@ public class StrategyEngineService
                 playbook = PathPlaybookResolver.ApplyIndexFilter(
                     playbook, regime, indexChangePct, bounceFromLow, aboveVwap);
 
-                var overrides = _adaptive.Adjust(policy, runtime, snap, now, playbook);
+                var atrRef = snap.PrevClose > 0 ? snap.PrevClose
+                    : snap.Open > 0 ? snap.Open
+                    : snap.Last;
+                var atrPct = TSpreadTarget.TryResolveAtrPct(policy.Forecast, atrRef);
+                var overrides = _adaptive.Adjust(
+                    policy, runtime, snap, now, playbook, atrPct, indexChangePct);
                 var effective = policy.ToEffective(overrides);
                 var anchor = _sessionTracker.ResolveAnchor(effective.Anchor, snap);
                 if (anchor <= 0) anchor = quote.LastPrice;

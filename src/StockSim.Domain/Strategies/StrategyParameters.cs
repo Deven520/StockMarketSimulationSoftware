@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -122,10 +123,19 @@ public sealed class StrategyParameters
         NormalizeRanges();
         var o = overrides ?? new RuntimeOverrides();
         var style = !string.IsNullOrWhiteSpace(o.StyleHint) ? o.StyleHint! : Style;
+        var targetSpread = o.TargetSpreadPct ?? 0m;
+        var sellDev = Triggers.SellDeviationPct.Resolve(o.SellDeviationPct);
+        var pullback = o.PullbackSellPct ?? Path.PullbackSellPct;
+        if (targetSpread > 0)
+        {
+            sellDev = TSpreadTarget.ApplySellFloor(sellDev, targetSpread);
+            pullback = TSpreadTarget.ApplyPullbackFloor(pullback, targetSpread);
+        }
+
         return new EffectiveStrategyParams
         {
             BuyDeviationPct = Triggers.BuyDeviationPct.Resolve(o.BuyDeviationPct),
-            SellDeviationPct = Triggers.SellDeviationPct.Resolve(o.SellDeviationPct),
+            SellDeviationPct = sellDev,
             PositionPctPerTrade = Sizing.PositionPctPerTrade.Resolve(o.PositionPctPerTrade),
             MaxTradesPerDay = Sizing.MaxTradesPerDay,
             KeepBaseLot = Sizing.KeepBaseLot,
@@ -151,11 +161,12 @@ public sealed class StrategyParameters
             BaseBuildRequirePreferWindow = BaseBuild.RequirePreferWindow,
             AllowBreakAvoid = o.AllowBreakAvoid,
             BreakAvoidSigma = o.BreakAvoidSigma ?? Path.BreakAvoidSigma,
-            PullbackSellPct = o.PullbackSellPct ?? Path.PullbackSellPct,
+            PullbackSellPct = pullback,
             BlockNewT = o.BlockNewT,
             SoftBandShrinkScale = o.SoftBandShrinkScale ?? 0.6m,
             PathLabel = o.PathLabel,
-            SkipNearPredictedHighAbandon = o.SkipNearPredictedHighAbandon
+            SkipNearPredictedHighAbandon = o.SkipNearPredictedHighAbandon,
+            TargetSpreadPct = targetSpread
         };
     }
 
@@ -381,9 +392,73 @@ public sealed class PathPolicy
     [JsonPropertyName("pullbackSellPct")]
     public decimal PullbackSellPct { get; set; } = 0.8m;
 
-    /// <summary>夜更可选：四类路径先验，仅加权开盘假设。</summary>
+    /// <summary>夜更可选：四类路径先验（路径名→权重数字），仅加权开盘假设。</summary>
     [JsonPropertyName("pathPriors")]
+    [JsonConverter(typeof(LenientStringDecimalDictionaryConverter))]
     public Dictionary<string, decimal>? PathPriors { get; set; }
+}
+
+/// <summary>
+/// Agent 常把 pathPriors 写成含 mode/bias/intradayBias 字符串的对象；只保留可解析为数字的项，其余忽略。
+/// </summary>
+public sealed class LenientStringDecimalDictionaryConverter : JsonConverter<Dictionary<string, decimal>?>
+{
+    public override Dictionary<string, decimal>? Read(
+        ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+            return null;
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            reader.Skip();
+            return null;
+        }
+
+        var dict = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndObject)
+                break;
+            if (reader.TokenType != JsonTokenType.PropertyName)
+                continue;
+
+            var name = reader.GetString() ?? "";
+            if (!reader.Read())
+                break;
+
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetDecimal(out var num))
+            {
+                dict[name] = num;
+            }
+            else if (reader.TokenType == JsonTokenType.String
+                     && decimal.TryParse(reader.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+            {
+                dict[name] = parsed;
+            }
+            else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+            {
+                reader.Skip();
+            }
+            // true/false/null 或非数字字符串（bias/mode 等）：已消费，忽略
+        }
+
+        return dict.Count == 0 ? null : dict;
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer, Dictionary<string, decimal>? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        writer.WriteStartObject();
+        foreach (var kv in value)
+            writer.WriteNumber(kv.Key, kv.Value);
+        writer.WriteEndObject();
+    }
 }
 
 public sealed class ParamRange
@@ -460,6 +535,8 @@ public sealed class RuntimeOverrides
     public string? PathLabel { get; set; }
     /// <summary>强势/HighGo 日：SoldHigh 不因「近预测高」放弃低吸。</summary>
     public bool SkipNearPredictedHighAbandon { get; set; }
+    /// <summary>波动目标捕获价差%（ATR%+盘中RV+板块），供卖阈地板与 BoughtLow 门控。</summary>
+    public decimal? TargetSpreadPct { get; set; }
 }
 
 /// <summary>边界钳制后的有效参数。</summary>
@@ -499,6 +576,8 @@ public sealed class EffectiveStrategyParams
     public decimal SoftBandShrinkScale { get; init; } = 0.6m;
     public string? PathLabel { get; init; }
     public bool SkipNearPredictedHighAbandon { get; init; }
+    /// <summary>目标捕获价差%：未达则倒T不平、正T新卖阈值抬高。</summary>
+    public decimal TargetSpreadPct { get; init; }
 }
 
 public enum SignalAction

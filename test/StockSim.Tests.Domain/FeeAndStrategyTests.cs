@@ -231,6 +231,114 @@ public class FeeAndStrategyTests
 
         var o = adaptive.Adjust(policy, runtime, snap, DateTime.Now);
         Assert.InRange(o.BuyDeviationPct!.Value, policy.Triggers.BuyDeviationPct.Min, policy.Triggers.BuyDeviationPct.Max);
-        Assert.InRange(o.SellDeviationPct!.Value, policy.Triggers.SellDeviationPct.Min, policy.Triggers.SellDeviationPct.Max);
+        // 卖偏离可因 TargetSpread 超过 ParamRange.Max，但仍受硬顶约束
+        Assert.True(o.SellDeviationPct!.Value >= policy.Triggers.SellDeviationPct.Min);
+        Assert.True(o.SellDeviationPct!.Value <= TSpreadTarget.MaxSellDeviationPct);
+        Assert.True(o.TargetSpreadPct is > 0);
+    }
+
+    [Fact]
+    public void TSpreadTarget_Computes_From_Atr_Rv_Sector()
+    {
+        var target = TSpreadTarget.ComputeTargetSpreadPct(atrPct: 3.0m, realizedVolPct: 0.8m, sectorIndexRetPct: 2.0m);
+        Assert.InRange(target, TSpreadTarget.MinTargetPct, TSpreadTarget.MaxTargetPct);
+        Assert.True(target > TSpreadTarget.ComputeTargetSpreadPct(1.0m, 0.4m, -2.0m));
+    }
+
+    [Fact]
+    public void ToEffective_Applies_TargetSpread_Sell_Floor()
+    {
+        var policy = StrategyParameters.Default();
+        var o = new RuntimeOverrides
+        {
+            SellDeviationPct = 0.8m,
+            TargetSpreadPct = 3.0m
+        };
+        var eff = policy.ToEffective(o);
+        Assert.Equal(3.0m, eff.TargetSpreadPct);
+        Assert.True(eff.SellDeviationPct >= TSpreadTarget.MinSellDeviationPct(3.0m));
+        Assert.True(eff.PullbackSellPct >= TSpreadTarget.MinPullbackSellPct(3.0m));
+    }
+
+    [Fact]
+    public void BoughtLow_Waits_Until_Target_Capture()
+    {
+        var evaluator = new IntradayTStrategyEvaluator();
+        var position = new Position
+        {
+            Symbol = "002611",
+            BaseQuantity = 0,
+            Quantity = 1000,
+            SellableQuantity = 1000
+        };
+        var policy = StrategyParameters.Default();
+        policy.Factors.UseVolumeConfirm = false;
+        policy.Risk.MinRoundTripEdgeBps = 0;
+        var runtime = new SymbolRuntimeState
+        {
+            Symbol = "002611",
+            State = TState.BoughtLow,
+            LastBuyPrice = 13.57m
+        };
+        var overrides = new RuntimeOverrides
+        {
+            SellDeviationPct = 0.5m,
+            TargetSpreadPct = 2.0m,
+            PullbackSellPct = 0.5m
+        };
+        var effective = policy.ToEffective(overrides);
+        // 仅 +0.7%：相对买入未达 2%×50%=1%
+        var quoteLow = new QuoteTick
+        {
+            Symbol = "002611",
+            LastPrice = 13.67m,
+            Ask = 13.67m,
+            Bid = 13.67m,
+            Timestamp = DateTime.UtcNow
+        };
+        var wait = evaluator.Evaluate(new EvaluateContext
+        {
+            Policy = policy,
+            Effective = effective,
+            Quote = quoteLow,
+            Position = position,
+            Runtime = runtime,
+            AnchorPrice = 13.50m,
+            DeviationPct = (13.67m - 13.50m) / 13.50m * 100m,
+            VolumeRatio = 1.2m,
+            Now = new DateTime(2026, 12, 16, 10, 30, 0),
+            StrategyDefinitionId = Guid.NewGuid(),
+            CanDoT = true,
+            AvailableCash = 50_000m
+        });
+        Assert.Equal(SignalAction.None, wait.Action);
+        Assert.Contains("未达目标价差", wait.Reason);
+
+        // +1.1%：达到捕获
+        var quoteOk = new QuoteTick
+        {
+            Symbol = "002611",
+            LastPrice = 13.72m,
+            Ask = 13.72m,
+            Bid = 13.72m,
+            Timestamp = DateTime.UtcNow
+        };
+        var sell = evaluator.Evaluate(new EvaluateContext
+        {
+            Policy = policy,
+            Effective = effective,
+            Quote = quoteOk,
+            Position = position,
+            Runtime = runtime,
+            AnchorPrice = 13.50m,
+            DeviationPct = (13.72m - 13.50m) / 13.50m * 100m,
+            VolumeRatio = 1.2m,
+            Now = new DateTime(2026, 12, 16, 10, 35, 0),
+            StrategyDefinitionId = Guid.NewGuid(),
+            CanDoT = true,
+            AvailableCash = 50_000m
+        });
+        Assert.Equal(SignalAction.Sell, sell.Action);
+        Assert.Equal(TState.Idle, runtime.State);
     }
 }

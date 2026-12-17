@@ -253,6 +253,14 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
 
             if ((deviation >= eff.SellDeviationPct && volOk) || pullbackExit)
             {
+                // 未达波动目标捕获价差：不平仓（ForceFlat/风控另路径）
+                if (!TSpreadTarget.MeetsBoughtLowCapture(
+                        runtime.LastBuyPrice ?? 0m, quote.LastPrice, eff.TargetSpreadPct))
+                {
+                    return None(quote.Symbol, id, poolId,
+                        $"{pathTag}BoughtLow 未达目标价差{eff.TargetSpreadPct:F2}%（相对买入），继续等待");
+                }
+
                 var (ok, qty, softNote) = ApplySoftBand(ctx, tradeQty, forSell: true);
                 if (!ok)
                     return None(quote.Symbol, id, poolId, $"{pathTag}{softNote}");
@@ -712,7 +720,8 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
     }
 
     /// <summary>
-    /// 开腿前经济性：毛捕获（偏离带×0.35）须 ≥ 约 2×双边费。
+    /// 开腿前经济性：毛捕获须 ≥ 约 2×双边费。
+    /// 有 TargetSpreadPct 时用目标×CaptureFraction；否则用偏离带×0.35。
     /// minRoundTripEdgeBps 仅在可达且不超过 MaxHardEdgeBps 时硬约束，避免夜更把 edge 抬到整日锁死。
     /// </summary>
     private static bool HasMinRoundTripEdge(decimal price, int qty, EffectiveStrategyParams eff)
@@ -720,8 +729,17 @@ public sealed class IntradayTStrategyEvaluator : IStrategyEvaluator
         if (eff.MinRoundTripEdgeBps < 0) return true;
         if (price <= 0 || qty < 100) return false;
 
-        var bandPct = Math.Abs(eff.SellDeviationPct) + Math.Abs(eff.BuyDeviationPct);
-        var expectedCaptureBps = bandPct / 100m * 10_000m * 0.35m;
+        decimal expectedCaptureBps;
+        if (eff.TargetSpreadPct > 0)
+        {
+            expectedCaptureBps = eff.TargetSpreadPct * TSpreadTarget.CaptureFraction / 100m * 10_000m;
+        }
+        else
+        {
+            var bandPct = Math.Abs(eff.SellDeviationPct) + Math.Abs(eff.BuyDeviationPct);
+            expectedCaptureBps = bandPct / 100m * 10_000m * 0.35m;
+        }
+
         var notional = price * qty;
         // A股往返粗估：佣金万三×2 + 印花卖万五 + 过户/滑点 ≈ 11bps，小额单抬高最低佣金影响
         var feeBps = notional < 20_000m ? 18m : 11m;

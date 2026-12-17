@@ -569,10 +569,12 @@ public class PerStockStrategyService
                 ? $"【StrategyPolicy】为 {item.Symbol} {item.Name} 输出 AdaptiveIntradayT StrategyPolicy(version=2)。{goalClauseStrategy}" +
                   "结合近21日行情、今日成交、决策日志、热点新闻与每日复盘迭代；只定边界与偏好（triggers/sizing/risk/session/style/path），不要输出盘中下单指令。" +
                   "payload.lockedForecast 已定稿：必须原样写入 parameters.forecast（或根级 forecast），禁止改写 predictedHigh/predictedLow。" +
-                  "另须输出 path（enable=true、confirmUntil=10:15、breakAvoidSigma、pullbackSellPct，可选 pathPriors）。" +
+                  "另须输出 path（enable=true、confirmUntil=10:15、breakAvoidSigma、pullbackSellPct；" +
+                  "可选 pathPriors，必须为路径名→0~1数字，如 {\"LowOpenHighGo\":0.35,\"HighOpenLowGo\":0.25}，禁止 mode/bias/intradayBias 等非数字字段）。" +
                   reviewHint
                 : $"【StrategyPolicy】为 {item.Symbol} {item.Name} 生成 AdaptiveIntradayT StrategyPolicy(version=2)：style/aggression/session/triggers/sizing/risk/factors/path/aiNotes。" +
                   $"{goalClauseStrategy}payload.lockedForecast 已定稿，必须原样放入 forecast，禁止改写高低价。用于状态机做T，参数是边界不是死脚本。" +
+                  "path.pathPriors 若输出须为路径名→数字权重，禁止字符串枚举字段（bias/mode/intradayBias）。" +
                   reviewHint;
 
             var strategyPayload = JsonSerializer.Serialize(new

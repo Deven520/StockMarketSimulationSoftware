@@ -18,6 +18,26 @@ public class PriceForecastMetricsTests
     }
 
     [Fact]
+    public void ResolveForecastDisplayRefClose_Uses_Last_When_Market_Closed()
+    {
+        // 盘前：Last=上收 14.06，PreClose=再前一日 13.35 → 应用 Last
+        Assert.Equal(14.06m, PriceForecastMetrics.ResolveForecastDisplayRefClose(14.06m, 13.35m, marketOpen: false));
+        // 开市：用昨收
+        Assert.Equal(13.35m, PriceForecastMetrics.ResolveForecastDisplayRefClose(14.06m, 13.35m, marketOpen: true));
+    }
+
+    [Fact]
+    public void ForecastPriceChgPct_Vs_Last_Not_Stale_PreClose()
+    {
+        // 东方精工类：预测高 14.51，上收 14.06 → ≈+3.20%；若错用 13.35 会得到虚高 +8.69%
+        var vsLast = PriceForecastMetrics.ForecastPriceChgPct(14.51m, 14.06m);
+        var vsStale = PriceForecastMetrics.ForecastPriceChgPct(14.51m, 13.35m);
+        Assert.Equal(3.20m, vsLast);
+        Assert.Equal(8.69m, vsStale);
+        Assert.True(vsStale > vsLast);
+    }
+
+    [Fact]
     public void CanFinalizeForecast_Allows_Past_Trading_Day()
     {
         var now = new DateTime(2026, 11, 9, 0, 40, 0);

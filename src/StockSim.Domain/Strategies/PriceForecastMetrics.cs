@@ -132,6 +132,36 @@ public static class PriceForecastMetrics
     public static bool IsSameDayForecastWindow(DateTime localNow)
         => AShareMarketSession.IsTradingDay(localNow) && localNow.TimeOfDay < MarketCloseTime;
 
+    /// <summary>
+    /// 池列表「预测高低涨跌幅%」的展示基准价。
+    /// 开市：用昨收 PreClose（相对今日开盘基准）。
+    /// 盘前/休市：东财常把 Last 留在上一交易日收盘，而 PreClose 仍是再前一日；
+    /// 此时若用 PreClose 会把涨跌幅算成相对 T-2，看起来「不准」。休市优先用 Last。
+    /// </summary>
+    public static decimal? ResolveForecastDisplayRefClose(
+        decimal? last,
+        decimal? preClose,
+        bool marketOpen)
+    {
+        if (marketOpen)
+        {
+            if (preClose is > 0) return preClose;
+            if (last is > 0) return last;
+            return null;
+        }
+
+        if (last is > 0) return last;
+        if (preClose is > 0) return preClose;
+        return null;
+    }
+
+    /// <summary>预测价相对基准的涨跌幅%。</summary>
+    public static decimal? ForecastPriceChgPct(decimal predictedPrice, decimal? refClose)
+    {
+        if (predictedPrice <= 0 || refClose is not > 0) return null;
+        return Math.Round((predictedPrice - refClose.Value) / refClose.Value * 100m, 2);
+    }
+
     /// <summary>兼容旧名：等同 <see cref="IsSameDayForecastWindow"/>。</summary>
     public static bool IsPreOpenForecast(DateTime localNow) => IsSameDayForecastWindow(localNow);
 

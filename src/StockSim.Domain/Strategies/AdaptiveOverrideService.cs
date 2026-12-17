@@ -11,7 +11,9 @@ public sealed class AdaptiveOverrideService
         SymbolRuntimeState runtime,
         SessionSnapshot snap,
         DateTime now,
-        PathPlaybookResolver.Playbook? playbook = null)
+        PathPlaybookResolver.Playbook? playbook = null,
+        decimal? atrPct = null,
+        decimal? sectorIndexRetPct = null)
     {
         var existing = runtime.Overrides;
         if (_lastAdjust.TryGetValue(runtime.Symbol, out var last)
@@ -29,10 +31,21 @@ public sealed class AdaptiveOverrideService
             ? 1m
             : Math.Clamp(snap.RealizedVolPct / expectedVol, 0.7m, 1.6m);
 
+        var targetSpread = TSpreadTarget.ComputeTargetSpreadPct(
+            atrPct, snap.RealizedVolPct, sectorIndexRetPct);
+
         var buyBase = policy.Triggers.BuyDeviationPct.Base;
         var sellBase = policy.Triggers.SellDeviationPct.Base;
         var buyAdj = buyBase * volScale;
         var sellAdj = sellBase * volScale;
+        // 按目标价差抬卖阈（ParamRange.Resolve 仍可能夹住；ToEffective 再按 TargetSpread 地板）
+        sellAdj = Math.Max(sellAdj, TSpreadTarget.MinSellDeviationPct(targetSpread));
+        // 买侧略加深，与目标成比例，避免「卖等得久、买过早」
+        var minBuyAbs = Math.Min(
+            TSpreadTarget.MinSellDeviationPct(targetSpread) * 0.85m,
+            targetSpread * 0.40m);
+        if (buyAdj < 0)
+            buyAdj = -Math.Max(Math.Abs(buyAdj), minBuyAbs);
         var sizeAdj = policy.Sizing.PositionPctPerTrade.Base / volScale;
 
         var aggression = Math.Clamp(policy.Aggression, 0.1m, 1m);
@@ -140,6 +153,17 @@ public sealed class AdaptiveOverrideService
             blockNewT = false;
         }
 
+        // 板块强势 / HighGo：目标再上移一点，推迟卖出
+        if (sectorIndexRetPct is >= 1.5m
+            || (pathLabel?.Contains("HighGo", StringComparison.OrdinalIgnoreCase) ?? false))
+        {
+            targetSpread = Math.Min(
+                TSpreadTarget.MaxTargetPct,
+                targetSpread * 1.12m);
+        }
+
+        pullback = TSpreadTarget.ApplyPullbackFloor(pullback ?? policy.Path.PullbackSellPct, targetSpread);
+
         var overrides = new RuntimeOverrides
         {
             BuyDeviationPct = buyAdj,
@@ -155,11 +179,14 @@ public sealed class AdaptiveOverrideService
             BlockNewT = blockNewT,
             SoftBandShrinkScale = softShrink,
             PathLabel = pathLabel,
-            SkipNearPredictedHighAbandon = skipNearHighAbandon
+            SkipNearPredictedHighAbandon = skipNearHighAbandon,
+            TargetSpreadPct = targetSpread
         };
 
         overrides.BuyDeviationPct = policy.Triggers.BuyDeviationPct.Resolve(overrides.BuyDeviationPct);
-        overrides.SellDeviationPct = policy.Triggers.SellDeviationPct.Resolve(overrides.SellDeviationPct);
+        // 卖偏离：Resolve 后仍按目标地板（可超过 Max，硬顶在 TSpreadTarget）
+        var sellResolved = policy.Triggers.SellDeviationPct.Resolve(overrides.SellDeviationPct);
+        overrides.SellDeviationPct = TSpreadTarget.ApplySellFloor(sellResolved, targetSpread);
         overrides.PositionPctPerTrade = policy.Sizing.PositionPctPerTrade.Resolve(overrides.PositionPctPerTrade);
 
         runtime.Overrides = overrides;
