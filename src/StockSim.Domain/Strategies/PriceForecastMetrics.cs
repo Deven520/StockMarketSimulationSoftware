@@ -300,7 +300,8 @@ public static class PriceForecastMetrics
         if (weakHistory)
             return (true, DefaultSearchBudget, $"近史偏弱/样本不足，条件检索×{DefaultSearchBudget}");
 
-        return (false, 0, "新闻与近史尚可，跳过检索");
+        // 多因子预测：即使新闻尚可，也允许 1 次检索补板块/大盘短讯
+        return (true, DefaultSearchBudget, $"多因子预测：补充检索板块/大盘短讯×{DefaultSearchBudget}");
     }
 
     public static decimal ResolveCapHighAtrMultiple(bool deepForecast)
@@ -531,14 +532,17 @@ public static class PriceForecastMetrics
     }
 
     /// <summary>
-    /// 硬钳制：相对参考价涨跌停近似上沿/下沿，并将区间宽度压到 ATR 带宽（默认/深度两档）。
+    /// 安全钳制：相对参考价涨跌停近似上沿/下沿；可选 ATR 可达包络。
+    /// 默认不强制 ATR 带宽（避免 mid±对称扩宽把方向性抹平）；
+    /// enforceAtrBandWidth=true 时保留旧的最小/最大带宽收束（仅回归/对照）。
     /// </summary>
     public static ForecastPolicy ClampForecastToTradingBand(
         ForecastPolicy forecast,
         decimal referencePrice,
         decimal? atr,
         decimal limitCapPct = DefaultLimitCapPct,
-        bool deepForecast = false)
+        bool deepForecast = false,
+        bool enforceAtrBandWidth = false)
     {
         if (forecast.PredictedHigh <= 0 || forecast.PredictedLow <= 0 || referencePrice <= 0)
             return forecast;
@@ -557,7 +561,7 @@ public static class PriceForecastMetrics
         low = Math.Max(low, minLow);
         if (high < low) (high, low) = (low, high);
 
-        // ATR 可达包络：禁止把上沿拉到「涨停级」却远超近史波动（历史主因：高估高）
+        // ATR 可达包络：软裁离谱上/下沿，但不对称扩宽
         if (atr is > 0)
         {
             var reachHigh = Math.Round(referencePrice + atr.Value * reachHighMult, 2);
@@ -566,23 +570,25 @@ public static class PriceForecastMetrics
             low = Math.Max(low, Math.Max(minLow, reachLow));
             if (high < low) (high, low) = (low, high);
 
-            var width = high - low;
-            var minW = Math.Round(atr.Value * minBand, 2);
-            var maxW = Math.Round(atr.Value * maxBand, 2);
-            if (width < minW)
+            if (enforceAtrBandWidth)
             {
-                var mid = (high + low) / 2m;
-                high = Math.Round(Math.Min(maxHigh, Math.Min(reachHigh, mid + minW / 2m)), 2);
-                low = Math.Round(Math.Max(minLow, Math.Max(reachLow, mid - minW / 2m)), 2);
-            }
-            else if (width > maxW)
-            {
-                // 收带宽时优先压上沿（历史 biasH>0 更常见），下沿少抬以免虚低
-                var overflow = width - maxW;
-                high = Math.Round(Math.Max(low + minW, high - overflow * 0.65m), 2);
-                low = Math.Round(Math.Min(high - minW, low + overflow * 0.35m), 2);
-                high = Math.Min(high, Math.Min(maxHigh, reachHigh));
-                low = Math.Max(low, Math.Max(minLow, reachLow));
+                var width = high - low;
+                var minW = Math.Round(atr.Value * minBand, 2);
+                var maxW = Math.Round(atr.Value * maxBand, 2);
+                if (width < minW)
+                {
+                    var mid = (high + low) / 2m;
+                    high = Math.Round(Math.Min(maxHigh, Math.Min(reachHigh, mid + minW / 2m)), 2);
+                    low = Math.Round(Math.Max(minLow, Math.Max(reachLow, mid - minW / 2m)), 2);
+                }
+                else if (width > maxW)
+                {
+                    var overflow = width - maxW;
+                    high = Math.Round(Math.Max(low + minW, high - overflow * 0.65m), 2);
+                    low = Math.Round(Math.Min(high - minW, low + overflow * 0.35m), 2);
+                    high = Math.Min(high, Math.Min(maxHigh, reachHigh));
+                    low = Math.Max(low, Math.Max(minLow, reachLow));
+                }
             }
         }
 
@@ -595,9 +601,85 @@ public static class PriceForecastMetrics
         forecast.PredictedHigh = high;
         forecast.PredictedLow = low;
         forecast.Rationale = (forecast.Rationale ?? string.Empty)
-            + $" | 硬钳制 ref={referencePrice:F2} cap±{capPct:0.#}% atrReach{(deepForecast ? "Deep" : "")}";
+            + $" | 安全钳制 ref={referencePrice:F2} cap±{capPct:0.#}%"
+            + (atr is > 0 ? $" atrReach{(deepForecast ? "Deep" : "")}" : "")
+            + (enforceAtrBandWidth ? " atrWidth" : "");
         forecast.CapHighByLimitPct = capPct;
         return forecast;
+    }
+
+    /// <summary>近史振幅与高低位置（供 Round1 多因子预测）。</summary>
+    public sealed record AmplitudeStats(
+        [property: System.Text.Json.Serialization.JsonPropertyName("avgRangePct5")] decimal? AvgRangePct5,
+        [property: System.Text.Json.Serialization.JsonPropertyName("avgRangePct10")] decimal? AvgRangePct10,
+        [property: System.Text.Json.Serialization.JsonPropertyName("avgRangePct20")] decimal? AvgRangePct20,
+        [property: System.Text.Json.Serialization.JsonPropertyName("spanPct20")] decimal? SpanPct20,
+        [property: System.Text.Json.Serialization.JsonPropertyName("high20")] decimal? High20,
+        [property: System.Text.Json.Serialization.JsonPropertyName("low20")] decimal? Low20,
+        [property: System.Text.Json.Serialization.JsonPropertyName("distToHigh20Pct")] decimal? DistToHigh20Pct,
+        [property: System.Text.Json.Serialization.JsonPropertyName("distToLow20Pct")] decimal? DistToLow20Pct,
+        [property: System.Text.Json.Serialization.JsonPropertyName("lastClose")] decimal? LastClose,
+        [property: System.Text.Json.Serialization.JsonPropertyName("atrPct14")] decimal? AtrPct14,
+        [property: System.Text.Json.Serialization.JsonPropertyName("note")] string? Note);
+
+    /// <summary>由日K计算近 5/10/20 日均振幅%、20 日高低与相对位置。</summary>
+    public static AmplitudeStats? BuildAmplitudeStats(
+        IEnumerable<DailyBar>? dailyBars,
+        DateTime asOfDate,
+        int atrPeriod = DefaultAtrPeriod)
+    {
+        var hist = dailyBars?
+            .Where(b => b.Date.Date < asOfDate.Date && b.Close > 0 && b.High > 0 && b.Low > 0)
+            .OrderBy(b => b.Date)
+            .ToList() ?? [];
+        if (hist.Count < 3) return null;
+
+        static decimal? AvgRangePct(IReadOnlyList<DailyBar> bars, int n)
+        {
+            if (bars.Count == 0) return null;
+            var take = bars.TakeLast(Math.Min(n, bars.Count)).ToList();
+            if (take.Count == 0) return null;
+            var sum = 0m;
+            var c = 0;
+            foreach (var b in take)
+            {
+                if (b.Close <= 0) continue;
+                sum += (b.High - b.Low) / b.Close * 100m;
+                c++;
+            }
+            return c == 0 ? null : Math.Round(sum / c, 2);
+        }
+
+        var last = hist[^1];
+        var win20 = hist.TakeLast(Math.Min(20, hist.Count)).ToList();
+        var high20 = win20.Max(b => b.High);
+        var low20 = win20.Min(b => b.Low);
+        var spanPct = last.Close > 0
+            ? Math.Round((high20 - low20) / last.Close * 100m, 2)
+            : (decimal?)null;
+        var distHigh = last.Close > 0 && high20 > 0
+            ? Math.Round((high20 - last.Close) / last.Close * 100m, 2)
+            : (decimal?)null;
+        var distLow = last.Close > 0 && low20 > 0
+            ? Math.Round((last.Close - low20) / last.Close * 100m, 2)
+            : (decimal?)null;
+        var atr = ComputeAverageTrueRange(hist, atrPeriod);
+        var atrPct = atr is > 0 && last.Close > 0
+            ? Math.Round(atr.Value / last.Close * 100m, 2)
+            : (decimal?)null;
+
+        return new AmplitudeStats(
+            AvgRangePct(hist, 5),
+            AvgRangePct(hist, 10),
+            AvgRangePct(hist, 20),
+            spanPct,
+            Math.Round(high20, 2),
+            Math.Round(low20, 2),
+            distHigh,
+            distLow,
+            Math.Round(last.Close, 2),
+            atrPct,
+            $"n={hist.Count} barsBefore={asOfDate:yyyy-MM-dd}");
     }
 
     /// <summary>AI 与 ATR 基线按权重融合（落盘为 calibrated_ai 或 ai）。</summary>

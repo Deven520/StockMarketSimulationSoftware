@@ -371,6 +371,9 @@ public class PerStockStrategyService
             detail?.Board?.PreClose,
             detail?.Board?.Last,
             deepForecast: deepForecast);
+        var amplitudeStats = PriceForecastMetrics.BuildAmplitudeStats(detail?.DailyBars, forecastTargetDate);
+        var (marketContext, sectorContext) = await BuildMarketAndSectorContextAsync(
+            item, detail, ct);
         var errorCard = await BuildForecastErrorCardAsync(item.Symbol, ct);
         var newsCatalyst = SuspectNewsCatalyst(hotNews, stockNews);
         var searchPlan = PriceForecastMetrics.ResolveForecastSearchPlan(
@@ -406,21 +409,23 @@ public class PerStockStrategyService
 
         var searchHint = searchPlan.Enabled
             ? deepForecast
-                ? $"【检索】深度预测：可用 webSearch 查该股/板块近期催化与风险，最多 {searchPlan.MaxSearches} 次；结合 payload 日K与新闻后给高低价；禁止改仓库文件。"
-                : $"【检索】条件触发：最多 webSearch {searchPlan.MaxSearches} 次（{searchPlan.Reason}）；优先查该股短讯/公告；结合 payload 后输出；禁止改仓库。"
-            : $"【检索】本次不启用 webSearch（{searchPlan.Reason}）；仅依据 payload 内日K/新闻/约束预测。";
+                ? $"【检索】深度预测：可用 webSearch 查该股/板块/大盘近期催化与风险，最多 {searchPlan.MaxSearches} 次；须结合 payload 多因子后给高低价；禁止改仓库文件。"
+                : $"【检索】最多 webSearch {searchPlan.MaxSearches} 次（{searchPlan.Reason}）；优先该股短讯/板块与大盘走向；结合 payload 后输出；禁止改仓库。"
+            : $"【检索】本次不启用 webSearch（{searchPlan.Reason}）；仅依据 payload 内多因子预测。";
 
         var forecastPrompt =
-            $"【ForecastOnly】为 {item.Symbol} {item.Name} 预测{forecastDayLabel} {forecastTargetDate:yyyy-MM-dd} 最高/最低价（元）。" +
+            $"【ForecastOnly·多因子】为 {item.Symbol} {item.Name} 预测{forecastDayLabel} {forecastTargetDate:yyyy-MM-dd} 最高/最低价（元）。" +
             $"本次视野={forecastScopeKey}；深度预测={(deepForecast ? "开" : "关")}。{horizonHint}" +
-            $"遵守 payload.forecastConstraints：predictedHigh∈[refClose,capHigh]，predictedLow∈[floorLow,refClose]，width∈[minWidth,maxWidth]（degraded 时可略放宽但仍须有理）。" +
+            "必须综合 payload：amplitudeStats（近期振幅/史高低位置）、marketContext（大盘）、sectorContext（板块代理/行业）、" +
+            "dailyBars、stockNews/hotNews、forecastConstraints、forecastErrorCard（若有）；给出有方向性的高低，禁止对称「震荡上沿/下沿」敷衍。" +
+            $"遵守 payload.forecastConstraints：predictedHigh∈[refClose,capHigh]，predictedLow∈[floorLow,refClose]（degraded 时可略放宽但仍须有理）；width 以 constraints 为参考而非强制对称壳。" +
             $"输出 JSON：{{analysis, forecast:{{forDate,predictedHigh,predictedLow,source:ai,countsTowardAccuracy:{(countTowardAcc ? "true" : "false")},softBandMode:softPrefer,capHighByLimitPct:{limitCapHint:0.#},work:{{ref,atr,capHigh,floorLow,chosenHigh,chosenLow}},rationale}}}}。" +
-            $"rationale 必须引用 constraints 数字；若检索过须简述依据；禁止「震荡上沿/下沿」空话。" +
+            "rationale 必须点名振幅、大盘/板块、新闻中的具体依据，并引用 constraints 数字；若检索过须简述。" +
             (newsCatalyst
                 ? "新闻疑似硬催化：上沿可相对 ATR 更积极，但仍 ≤ capHigh。"
                 : deepForecast
-                    ? "无明显硬催化：仍可按波动给合理振幅，但禁止无依据顶满涨停。"
-                    : "无明显硬催化：禁止把上沿无依据拉近涨停，落在 constraints 带宽内。") +
+                    ? "无明显硬催化：仍可按多因子给合理不对称振幅，禁止无依据顶满涨停。"
+                    : "无明显硬催化：禁止无依据拉近涨停；可按大盘/板块强弱倾斜上下沿。") +
             "目标收益仅供风险偏好参考，禁止为凑收益拉宽区间。" +
             searchHint +
             calibrationHint +
@@ -463,6 +468,9 @@ public class PerStockStrategyService
             marketDataNote = detail.DataSourceNote,
             dailyBars = daily21,
             quote = quotePayload,
+            amplitudeStats,
+            marketContext,
+            sectorContext,
             hotNews = hotNews.Select(n => new { n.Title, n.Summary, n.Source, n.PublishedAt }),
             stockNews = stockNews.Select(n => new { n.Title, n.Summary, n.Source }),
             newsCatalystSuspected = newsCatalyst,
@@ -1218,8 +1226,8 @@ public class PerStockStrategyService
     }
 
     /// <summary>
-    /// 运营用预测写入 Policy：AI→(分桶校准)→ATR可达硬钳→与 ATR 融合；无 AI 则 ATR；禁止占位污染。
-    /// 低准确率时下调 aggression。
+    /// 运营用预测写入 Policy：AI→(分桶校准)→安全钳制（涨跌停+ATR可达软裁）；
+    /// 不再与 ATR 融合，避免方向性被抹平。无 AI 则 ATR 基线兜底。
     /// </summary>
     private static void ApplyOperationalForecast(
         StrategyParameters policy,
@@ -1275,30 +1283,21 @@ public class PerStockStrategyService
 
             operational.RecentCombinedAccuracyPct = avgAiAcc;
 
+            // 参考价优先 ATR 基线中枢；否则用 AI 区间中点
             refPrice ??= (operational.PredictedHigh + operational.PredictedLow) / 2m;
             if (refPrice is > 0)
-                operational = PriceForecastMetrics.ClampForecastToTradingBand(
-                    operational, refPrice.Value, atr, limitCap, deepForecast);
-
-            if (atrBaseline is not null && !deepForecast)
             {
-                // AI 若长期不如 ATR，进一步压 AI 权重（深度预测跳过融合，保留 AI 振幅）
-                var w = PriceForecastMetrics.ResolveOperationalAiBlendWeight(avgAiAcc, deepForecast: false);
-                if (bias.AtrAvgCombined is { } atrAcc && avgAiAcc is { } aiAcc && aiAcc + 3m < atrAcc)
-                    w = Math.Min(w, 0.42m);
-                operational = PriceForecastMetrics.BlendAiWithAtr(operational, atrBaseline, w);
                 operational = PriceForecastMetrics.ClampForecastToTradingBand(
                     operational,
-                    refPrice ?? (operational.PredictedHigh + operational.PredictedLow) / 2m,
+                    refPrice.Value,
                     atr,
                     limitCap,
-                    deepForecast: false);
-            }
-            else if (deepForecast)
-            {
-                operational.Rationale = (operational.Rationale ?? string.Empty) + " | 深度预测跳过ATR融合";
+                    deepForecast,
+                    enforceAtrBandWidth: false);
             }
 
+            operational.Rationale = (operational.Rationale ?? string.Empty)
+                + (deepForecast ? " | 深度预测跳过ATR融合" : " | 多因子预测跳过ATR融合");
             operational.RecentCombinedAccuracyPct = avgAiAcc;
         }
         else if (atrBaseline is not null)
@@ -1327,6 +1326,71 @@ public class PerStockStrategyService
             || s.StartsWith("688", StringComparison.Ordinal) || s.StartsWith("689", StringComparison.Ordinal))
             return 20m;
         return PriceForecastMetrics.DefaultLimitCapPct;
+    }
+
+    /// <summary>沪深300 / 创业板指轻量报价 + 个股行业/标签作板块代理（不新接行业指数）。</summary>
+    private async Task<(object? Market, object? Sector)> BuildMarketAndSectorContextAsync(
+        StockPoolItem item,
+        StockDetailBundle? detail,
+        CancellationToken ct)
+    {
+        const string hs300 = "000300";
+        const string chiNext = "399006";
+        IReadOnlyDictionary<string, LightStockQuote> idx = new Dictionary<string, LightStockQuote>();
+        try
+        {
+            var list = await _details.GetLightQuotesAsync(new[] { hs300, chiNext }, ct);
+            idx = list
+                .GroupBy(q => q.Symbol, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "BuildMarketAndSectorContext index quotes failed");
+        }
+
+        idx.TryGetValue(hs300, out var hs);
+        idx.TryGetValue(chiNext, out var cyb);
+
+        object? QuoteRow(LightStockQuote? q, string fallbackName) => q is null
+            ? null
+            : new
+            {
+                symbol = q.Symbol,
+                name = string.IsNullOrWhiteSpace(q.Name) ? fallbackName : q.Name,
+                last = q.Last,
+                preClose = q.PreClose,
+                changePercent = q.ChangePercent,
+                asOf = q.AsOf
+            };
+
+        var market = new
+        {
+            hs300 = QuoteRow(hs, "沪深300"),
+            chiNext = QuoteRow(cyb, "创业板指"),
+            note = "大盘代理：沪深300 + 创业板指当日涨跌；多日走势可检索补强"
+        };
+
+        var s = item.Symbol.Trim();
+        var boardProxy = s.StartsWith("300", StringComparison.Ordinal)
+                         || s.StartsWith("301", StringComparison.Ordinal)
+                         || s.StartsWith("688", StringComparison.Ordinal)
+                         || s.StartsWith("689", StringComparison.Ordinal)
+            ? "chiNext"
+            : "hs300";
+        var proxyQ = boardProxy == "chiNext" ? cyb : hs;
+        var sector = new
+        {
+            industry = detail?.Fundamentals?.Industry,
+            poolTags = item.Tags,
+            themePreferenceHint = (string?)null,
+            boardProxySymbol = boardProxy == "chiNext" ? chiNext : hs300,
+            boardProxyName = boardProxy == "chiNext" ? "创业板指" : "沪深300",
+            boardProxyChangePercent = proxyQ?.ChangePercent,
+            note = "板块用行业字段+池标签+对应宽基指数代理；精细行业指数本期不接入"
+        };
+
+        return (market, sector);
     }
 
     private sealed record ForecastBiasStats(

@@ -250,7 +250,7 @@ public class PriceForecastMetricsTests
     }
 
     [Fact]
-    public void ClampForecastToTradingBand_Caps_Limit_And_Atr_Width()
+    public void ClampForecastToTradingBand_Caps_Limit_And_Atr_Reach_Without_Symmetric_Width()
     {
         var raw = new ForecastPolicy
         {
@@ -259,10 +259,44 @@ public class PriceForecastMetricsTests
             Source = "ai",
             CountsTowardAccuracy = true
         };
+        // 默认：涨跌停 + ATR 可达软裁，不再强制 ATR 带宽对称收束
         var clamped = PriceForecastMetrics.ClampForecastToTradingBand(raw, 100m, atr: 5m, limitCapPct: 12m);
         Assert.True(clamped.PredictedHigh <= 112m);
         Assert.True(clamped.PredictedLow >= 88m);
-        Assert.True(clamped.PredictedHigh - clamped.PredictedLow <= 5m * PriceForecastMetrics.MaxAtrBandMultiple + 0.01m);
+        var reachHigh = 100m + 5m * PriceForecastMetrics.ReachableHighAtrMultiple;
+        Assert.True(clamped.PredictedHigh <= reachHigh + 0.01m);
+
+        // 对照：enforceAtrBandWidth 仍可收最大带宽
+        var raw2 = new ForecastPolicy
+        {
+            PredictedHigh = 140m,
+            PredictedLow = 90m,
+            Source = "ai",
+            CountsTowardAccuracy = true
+        };
+        var tight = PriceForecastMetrics.ClampForecastToTradingBand(
+            raw2, 100m, atr: 5m, limitCapPct: 12m, enforceAtrBandWidth: true);
+        Assert.True(tight.PredictedHigh - tight.PredictedLow
+                    <= 5m * PriceForecastMetrics.MaxAtrBandMultiple + 0.01m);
+    }
+
+    [Fact]
+    public void ClampForecastToTradingBand_Does_Not_Symmetrically_Expand_Narrow_Band()
+    {
+        // AI 给出偏多窄区间：上沿明显多于下沿相对中枢
+        var raw = new ForecastPolicy
+        {
+            PredictedHigh = 103.5m,
+            PredictedLow = 99.8m,
+            Source = "ai",
+            CountsTowardAccuracy = true
+        };
+        var clamped = PriceForecastMetrics.ClampForecastToTradingBand(
+            raw, 100m, atr: 5m, limitCapPct: 12m, enforceAtrBandWidth: false);
+        Assert.Equal(103.5m, clamped.PredictedHigh);
+        Assert.Equal(99.8m, clamped.PredictedLow);
+        // 若旧逻辑 mid±对称扩，会把低点压到约 100-(minW/2)
+        Assert.True(clamped.PredictedHigh - 100m > 100m - clamped.PredictedLow);
     }
 
     [Fact]
@@ -415,6 +449,17 @@ public class PriceForecastMetricsTests
         Assert.True(conditional.Enabled);
         Assert.Equal(PriceForecastMetrics.DefaultSearchBudget, conditional.MaxSearches);
 
+        // 多因子：新闻与近史尚可时仍允许 1 次补充检索
+        var multiFactor = PriceForecastMetrics.ResolveForecastSearchPlan(
+            deepForecast: false,
+            newsCatalystSuspected: false,
+            hasStockNews: true,
+            hasHotNews: true,
+            avgAiCombinedAccuracyPct: 70m,
+            biasSampleCount: 8);
+        Assert.True(multiFactor.Enabled);
+        Assert.Equal(PriceForecastMetrics.DefaultSearchBudget, multiFactor.MaxSearches);
+
         var deep = PriceForecastMetrics.ResolveForecastSearchPlan(
             deepForecast: true,
             newsCatalystSuspected: true,
@@ -424,6 +469,65 @@ public class PriceForecastMetricsTests
             biasSampleCount: 10);
         Assert.True(deep.Enabled);
         Assert.Equal(PriceForecastMetrics.DeepSearchBudget, deep.MaxSearches);
+    }
+
+    [Fact]
+    public void BuildAmplitudeStats_Computes_Ranges_And_Dist_To_HighLow()
+    {
+        var bars = new List<DailyBar>();
+        var d = new DateTime(2026, 10, 1);
+        for (var i = 0; i < 25; i++)
+        {
+            var close = 100m + i;
+            bars.Add(new DailyBar
+            {
+                Date = d.AddDays(i),
+                Open = close,
+                High = close + 2m,
+                Low = close - 1m,
+                Close = close,
+                Volume = 1000,
+                Amount = 100000
+            });
+        }
+
+        var stats = PriceForecastMetrics.BuildAmplitudeStats(bars, new DateTime(2026, 10, 30));
+        Assert.NotNull(stats);
+        Assert.True(stats!.AvgRangePct5 is > 0);
+        Assert.True(stats.AvgRangePct20 is > 0);
+        Assert.True(stats.High20 >= stats.Low20);
+        Assert.True(stats.LastClose is > 0);
+        Assert.True(stats.DistToHigh20Pct is >= 0);
+        Assert.True(stats.DistToLow20Pct is >= 0);
+        Assert.True(stats.AtrPct14 is > 0);
+    }
+
+    [Fact]
+    public void BlendAiWithAtr_Skipped_Path_Preserves_Asymmetric_Ai()
+    {
+        // 模拟运营：只钳制、不融合 → 保留 AI 不对称
+        var ai = new ForecastPolicy
+        {
+            PredictedHigh = 108m,
+            PredictedLow = 99m,
+            Source = "ai",
+            CountsTowardAccuracy = true,
+            Rationale = "偏多"
+        };
+        var atr = new ForecastPolicy
+        {
+            PredictedHigh = 105m,
+            PredictedLow = 95m,
+            Source = "atr_baseline"
+        };
+        var clamped = PriceForecastMetrics.ClampForecastToTradingBand(
+            ai, 100m, atr: 5m, limitCapPct: 12m, enforceAtrBandWidth: false);
+        // 运营路径跳过融合：保留 AI 不对称；融合会把区间拉向 ATR±对称壳
+        var blended = PriceForecastMetrics.BlendAiWithAtr(clamped, atr, 0.5m);
+        Assert.Equal(108m, clamped.PredictedHigh);
+        Assert.Equal(99m, clamped.PredictedLow);
+        Assert.True(clamped.PredictedHigh > blended.PredictedHigh);
+        Assert.True(clamped.PredictedLow > blended.PredictedLow);
     }
 
     [Fact]
